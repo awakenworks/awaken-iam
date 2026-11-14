@@ -20,7 +20,7 @@ awaken-iam-client.workspace = true
 # crate's optional `postgres` runner targets async sqlx (the canonical SQLite
 # shell lives in the sibling crate `awaken-scoped-migration-sqlite`, foundation
 # ADR-0005), so the runner is deliberately left off.
-awaken-scoped-migration = { version = "=0.1.0-dev", git = "https://github.com/awakenworks/awaken-foundation.git", rev = "36f855b929a3e22133229af2b0e3158281e22e51" }
+awaken-scoped-migration = { version = "=0.1.0-dev", git = "https://github.com/awakenworks/awaken-foundation.git", rev = "1e15e92a7c5c53a16eff00f53427fd5253b90b61" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +36,8 @@ ed25519-dalek = "2"
 # resolves a different rusqlite (mirrors awaken-foundation ADR-0005; the sqlite
 # store only uses API stable across the whole range). The floor is compile- and
 # test-guarded by the `rusqlite-floor` CI job; move both together.
+# ADR-0003 requires the patched bundled SQLite line; the reviewed shared
+# libsqlite3-sys 0.39.1 owner supplies SQLite 3.54.1 (RUSTSEC-2026-0459).
 rusqlite = { version = ">=0.41.1, <0.42", features = ["bundled"] }
 postgres = "0.19.14"
 native-tls = "0.2"
