@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "awaken-scoped-migration"
 version = "0.1.0-dev"
-source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=fa24b9061f7f9f235f1a5dd1f83b7b0d2650a321#fa24b9061f7f9f235f1a5dd1f83b7b0d2650a321"
+source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=1e15e92a7c5c53a16eff00f53427fd5253b90b61#1e15e92a7c5c53a16eff00f53427fd5253b90b61"
 dependencies = [
  "sha2 0.10.9",
  "thiserror",

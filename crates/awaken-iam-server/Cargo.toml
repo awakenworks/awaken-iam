@@ -20,7 +20,7 @@ awaken-iam-client.workspace = true
 # crate's optional `postgres` runner targets async sqlx (the canonical SQLite
 # shell lives in the sibling crate `awaken-scoped-migration-sqlite`, foundation
 # ADR-0005), so the runner is deliberately left off.
-awaken-scoped-migration = { version = "=0.1.0-dev", git = "https://github.com/awakenworks/awaken-foundation.git", rev = "fa24b9061f7f9f235f1a5dd1f83b7b0d2650a321" }
+awaken-scoped-migration = { version = "=0.1.0-dev", git = "https://github.com/awakenworks/awaken-foundation.git", rev = "1e15e92a7c5c53a16eff00f53427fd5253b90b61" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
