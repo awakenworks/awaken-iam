@@ -28,3 +28,4 @@
 | [0024](0024-authorization-freshness-is-observation-not-authority.md) | Authorization freshness is observation, not authority | Proposed |
 | [0027](0027-scoped-contextual-batches-and-positive-resource-candidates.md) | Scoped contextual batches and positive Resource candidates | Proposed |
 | [0028](0028-versioned-api-token-verifiers.md) | Versioned API token verifiers | Accepted |
+| [0029](0029-step-up-authentication-evidence-and-max-age.md) | Step-up authentication evidence and `max_age` decisions | Proposed |

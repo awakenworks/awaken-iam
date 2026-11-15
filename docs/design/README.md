@@ -5,6 +5,7 @@
 - [Permission mechanisms](permission-mechanisms.md)
 - [Authorization engine](authorization-engine.md)
 - [Resource candidate and contextual batch test design](resource-candidate-authorization-testing.md)
+- [Step-up authentication test design](step-up-authentication-testing.md)
 - [Seeding and provisioning](seeding-and-provisioning.md)
 - [Consumer integration](consumer-integration.md)
 - [Identity and auth server](auth-server.md)
