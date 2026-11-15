@@ -290,9 +290,15 @@ pub(super) fn evaluate<S: PolicyStore + AccountRepository + AuthorizationProfile
     let scoped = evaluator.authorize_resource(request);
     let inherited =
         super::registered_resource::native_current_evaluator(state)?.authorize_resource(request);
-    use awaken_iam_contract::AuthorizationDecision::{Allow, Deny, RequireApproval};
+    use awaken_iam_contract::AuthorizationDecision::{
+        Allow, Deny, ReauthenticationRequired, RequireApproval,
+    };
+    // Inherited native ceilings constrain a scoped permission, including a
+    // `max_age` withheld at an adjacent server clock reading (ADR-0029).
     Ok(match (scoped.decision, inherited.decision) {
-        (_, Deny) | (Allow, RequireApproval) => inherited,
+        (_, Deny)
+        | (Allow, RequireApproval)
+        | (Allow | RequireApproval, ReauthenticationRequired) => inherited,
         _ => scoped,
     })
 }
