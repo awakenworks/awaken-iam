@@ -601,7 +601,30 @@ pub struct RefreshToken {
     pub rotated_at: Option<Timestamp>,
     /// Revocation timestamp; once set the token can no longer be rotated.
     pub revoked_at: Option<Timestamp>,
+    /// Login evidence of the session the chain descends from (ADR-0029).
+    /// Every rotation copies it unchanged; a chain without one never gains one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<UserAuthentication>,
 }
+
+/// One completed interactive login, as OIDC `auth_time` and `amr` (ADR-0029).
+///
+/// `auth_time` is Unix seconds of the moment IAM established the session.
+/// `amr` is descriptive only: IAM emits `fed` for an upstream identity-provider
+/// login and nothing otherwise. Credentials without a login lineage carry no
+/// value at all, never a substituted time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserAuthentication {
+    /// Unix seconds of the completed login.
+    pub auth_time: i64,
+    /// Authentication method references (RFC 8176 style); empty when unattested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
+}
+
+/// `amr` value for a session established by an upstream identity provider.
+pub const AMR_FEDERATED: &str = "fed";
 
 impl RefreshToken {
     /// Whether the token may still be rotated at `now`: not revoked, not already

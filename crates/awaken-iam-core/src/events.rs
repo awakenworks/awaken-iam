@@ -392,6 +392,7 @@ fn render_decision(decision: AuthorizationDecision) -> &'static str {
         AuthorizationDecision::Allow => "allow",
         AuthorizationDecision::Deny => "deny",
         AuthorizationDecision::RequireApproval => "require_approval",
+        AuthorizationDecision::ReauthenticationRequired => "reauthentication_required",
     }
 }
 
@@ -816,6 +817,27 @@ mod tests {
         assert!(event.detail().contains("grants=[] roles=[]"));
         // A decision is the only audit-only event.
         assert!(!event.fences_snapshot());
+    }
+
+    #[test]
+    fn reauthentication_decision_renders_with_its_own_code() {
+        let event = DomainEvent::AuthorizationDecided {
+            trace: DecisionTrace::capture(
+                &request("pack.publish"),
+                &AuthorizationTrace {
+                    decision: AuthorizationDecision::ReauthenticationRequired,
+                    reason: DecisionReason::ReauthenticationRequired,
+                    matched_grants: Vec::new(),
+                    matched_roles: Vec::new(),
+                    obligation: None,
+                },
+            ),
+        };
+        assert!(
+            event
+                .detail()
+                .contains("decision=reauthentication_required")
+        );
     }
 
     #[test]

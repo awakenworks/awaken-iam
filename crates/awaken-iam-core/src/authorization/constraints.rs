@@ -21,12 +21,13 @@ impl PolicySet {
     /// Evaluate the same effect lattice with owner-resolved resource facts.
     pub fn evaluate_resource(&self, request: &ResourceAuthorizationRequest) -> AuthorizationTrace {
         let chain = request.request.principal_chain().collect::<Vec<_>>();
-        self.evaluate_chain_context(
+        let trace = self.evaluate_chain_context(
             &chain,
             &request.request.action,
             &request.request.scope,
             Some(&request.context),
-        )
+        );
+        super::step_up::apply_max_age(trace, request)
     }
 
     pub(super) fn bundle_owner_allows(&self, role: &RoleId, scope: &ScopeRef) -> bool {

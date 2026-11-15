@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
-use awaken_iam_contract::{AccountId, Timestamp};
+use awaken_iam_contract::{AccountId, Timestamp, UserAuthentication};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -381,6 +381,8 @@ pub struct AuthorizedGrant {
     pub scopes: Vec<String>,
     /// OIDC `nonce` to bind into an issued `id_token`, if the request carried one.
     pub nonce: Option<String>,
+    /// Login evidence of the session that authorized the code (ADR-0029).
+    pub authentication: Option<UserAuthentication>,
 }
 
 /// Internal record of an issued, not-yet-redeemed authorization code.
@@ -404,6 +406,8 @@ pub struct StoredAuthorizationCode {
     pub expires_at: Timestamp,
     /// Consumption timestamp; `None` until the atomic replay fence succeeds.
     pub consumed_at: Option<Timestamp>,
+    /// Login evidence of the authorizing session; `None` for codes without one.
+    pub authentication: Option<UserAuthentication>,
 }
 
 /// Process-local authorization-code repository for tests and single-process
@@ -540,6 +544,19 @@ impl<E: EntropySource> OAuthAuthorizationServer<E> {
         now: Timestamp,
         expires_at: Timestamp,
     ) -> Result<IssuedAuthorizationCode, OAuthProviderError> {
+        self.issue_authenticated_code(account_id, None, request, now, expires_at)
+    }
+
+    /// [`issue_code`](Self::issue_code) for a code authorized by a session whose
+    /// login evidence must reach the redeemed tokens (ADR-0029).
+    pub fn issue_authenticated_code(
+        &mut self,
+        account_id: AccountId,
+        authentication: Option<UserAuthentication>,
+        request: &AuthorizationRequest,
+        now: Timestamp,
+        expires_at: Timestamp,
+    ) -> Result<IssuedAuthorizationCode, OAuthProviderError> {
         let client = self
             .clients
             .get(&request.client_id)
@@ -582,6 +599,7 @@ impl<E: EntropySource> OAuthAuthorizationServer<E> {
                 nonce: request.nonce.clone(),
                 expires_at,
                 consumed_at: None,
+                authentication,
             })
             .map_err(|_| OAuthProviderError::StorageUnavailable)?;
 
@@ -656,6 +674,7 @@ impl<E: EntropySource> OAuthAuthorizationServer<E> {
             account_id: stored.account_id.clone(),
             scopes: stored.scopes.clone(),
             nonce: stored.nonce.clone(),
+            authentication: stored.authentication.clone(),
         })
     }
 }
@@ -758,6 +777,39 @@ mod tests {
             vec!["openid".to_string(), "email".to_string()]
         );
         assert_eq!(grant.nonce.as_deref(), Some("nonce-1"));
+        assert_eq!(grant.authentication, None, "a plain code carries no login");
+    }
+
+    #[test]
+    fn an_authenticated_code_hands_its_session_evidence_to_the_redeemer() {
+        let (verifier, challenge) = pkce_pair();
+        let mut server = server(public_registry());
+        let evidence = UserAuthentication {
+            auth_time: 1_781_827_200,
+            amr: vec!["fed".into()],
+        };
+        let issued = server
+            .issue_authenticated_code(
+                account(),
+                Some(evidence.clone()),
+                &authz_request(Some(challenge)),
+                now(),
+                soon(),
+            )
+            .expect("issue");
+        let grant = server
+            .redeem_code(
+                &TokenRedemption {
+                    client_id: "product-web".into(),
+                    client_secret: None,
+                    code: issued.code,
+                    redirect_uri: "https://product.example/cb".into(),
+                    code_verifier: Some(verifier),
+                },
+                now(),
+            )
+            .expect("redeem");
+        assert_eq!(grant.authentication, Some(evidence));
     }
 
     #[test]

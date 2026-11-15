@@ -26,7 +26,8 @@ use crate::error::ApiError;
 /// so the guard owns the HTTP/error conversion and products do not reach into
 /// the contract directly.
 ///
-/// `deny > require_approval > allow > default-deny` is the precedence rule.
+/// `deny > reauthentication_required > require_approval > allow > default-deny`
+/// is the precedence rule.
 /// Transport errors map to [`Enforcement::Deny`] (fail-closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enforcement {
@@ -36,6 +37,9 @@ pub enum Enforcement {
     Deny,
     /// The action is permitted only after the caller completes an approval step.
     RequireApproval,
+    /// The person must authenticate again before the action may be decided
+    /// (ADR-0029). It never admits the action.
+    ReauthenticationRequired,
 }
 
 impl Enforcement {
@@ -54,11 +58,17 @@ impl Enforcement {
         self == Enforcement::RequireApproval
     }
 
+    /// Whether the person must authenticate again before proceeding.
+    pub fn requires_reauthentication(self) -> bool {
+        self == Enforcement::ReauthenticationRequired
+    }
+
     /// Convert a non-Allow enforcement to a problem+JSON [`ApiError`].
     ///
     /// Returns `None` for [`Enforcement::Allow`] (no error needed) and `Some`
-    /// for [`Enforcement::Deny`] and [`Enforcement::RequireApproval`] (both
-    /// produce a `403 Forbidden`).
+    /// otherwise: [`Enforcement::Deny`] and [`Enforcement::RequireApproval`]
+    /// produce a `403 Forbidden`, and
+    /// [`Enforcement::ReauthenticationRequired`] a `401 Unauthorized`.
     pub fn into_api_error(self) -> Option<ApiError> {
         match self {
             Enforcement::Allow => None,
@@ -73,6 +83,12 @@ impl Enforcement {
                 title: "Approval Required".into(),
                 status: 403,
                 detail: "The action requires an approval step before it may proceed.".into(),
+            }),
+            Enforcement::ReauthenticationRequired => Some(ApiError {
+                r#type: "https://iam.awakenworks.io/problems/reauthentication-required".into(),
+                title: "Reauthentication Required".into(),
+                status: 401,
+                detail: "The action requires a more recent sign-in.".into(),
             }),
         }
     }
@@ -96,6 +112,9 @@ impl From<AuthorizationDecision> for Enforcement {
             AuthorizationDecision::Allow => Enforcement::Allow,
             AuthorizationDecision::Deny => Enforcement::Deny,
             AuthorizationDecision::RequireApproval => Enforcement::RequireApproval,
+            AuthorizationDecision::ReauthenticationRequired => {
+                Enforcement::ReauthenticationRequired
+            }
         }
     }
 }
@@ -225,6 +244,18 @@ mod tests {
     }
 
     #[test]
+    fn reauthentication_is_a_401_challenge_and_never_allowed() {
+        let e = Enforcement::from(AuthorizationDecision::ReauthenticationRequired);
+        assert_eq!(e, Enforcement::ReauthenticationRequired);
+        assert!(e.requires_reauthentication());
+        assert!(!e.is_allowed());
+        assert!(!e.requires_approval());
+        let err = e.into_api_error().unwrap();
+        assert_eq!(err.status, 401);
+        assert!(err.r#type.contains("reauthentication-required"));
+    }
+
+    #[test]
     fn allow_to_api_error_is_none() {
         assert!(Enforcement::Allow.into_api_error().is_none());
         assert!(Enforcement::Allow.to_ai_sdk().is_none());
@@ -237,6 +268,7 @@ mod tests {
             Enforcement::Allow,
             Enforcement::Deny,
             Enforcement::RequireApproval,
+            Enforcement::ReauthenticationRequired,
         ] {
             assert_eq!(variant.to_ai_sdk(), variant.into_api_error());
             assert_eq!(variant.to_ag_ui(), variant.into_api_error());

@@ -474,6 +474,40 @@ mod tests {
     }
 
     #[test]
+    fn local_max_age_uses_the_cache_clock_and_the_same_outcomes_as_remote() {
+        // ADR-0029: the snapshot evaluator applies the shared core rule; the
+        // caller's `evaluated_at` never decides freshness.
+        let mut cache = SnapshotCache::new(StubTransport::new(5));
+        cache.sync().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ask = |auth_time: i64| awaken_iam_contract::ResourceAuthorizationRequest {
+            request: request("pack.read"),
+            context: awaken_iam_contract::AuthorizationContext {
+                evaluated_at: Some(auth_time * 1000),
+                max_age: Some(300),
+                authentication: Some(awaken_iam_contract::AuthenticationEvidence {
+                    account_id: AccountId("acct_1".into()),
+                    auth_time,
+                }),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            cache.authorize_resource_outcome(&ask(now - 30)).decision,
+            AuthorizationDecision::Allow
+        );
+        let stale = cache.authorize_resource_outcome(&ask(now - 3_600));
+        assert_eq!(
+            stale.decision,
+            AuthorizationDecision::ReauthenticationRequired
+        );
+        assert_eq!(stale.reason, "reauthentication_required");
+    }
+
+    #[test]
     fn local_outcome_is_byte_identical_to_server_evaluation() {
         let mut cache = SnapshotCache::new(StubTransport::new(5));
         cache.sync().unwrap();

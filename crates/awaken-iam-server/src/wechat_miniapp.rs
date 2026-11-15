@@ -216,6 +216,8 @@ async fn exchange_token(
             access_expires_at: now_i64 + ACCESS_TOKEN_TTL_SECS as i64,
             now: crate::clock::timestamp(now),
             refresh_expires_at: crate::clock::timestamp(now + REFRESH_TOKEN_TTL_SECS),
+            // Silent `wx.login` is not an interactive login (ADR-0029).
+            authentication: None,
         })
         .await
         .map_err(auth_error)?;
@@ -300,6 +302,15 @@ mod tests {
             .await
             .verify_access_token(&first_body.access_token)
             .unwrap();
+        assert_eq!(
+            auth.lock()
+                .await
+                .verify_delegated_access_token(&first_body.access_token)
+                .unwrap()
+                .auth_time,
+            None,
+            "silent wx.login is never an interactive login (ADR-0029)"
+        );
         let second = app
             .clone()
             .oneshot(call("customer-a", "valid", "tutor-api"))

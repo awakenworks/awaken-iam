@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 mod client_auth;
+#[cfg(test)]
+mod step_up_tests;
 
 use crate::{
     AccessTokenExchange, AuthApi, AuthApiError, DownstreamAuthorizeRequest,
@@ -105,6 +107,13 @@ struct AuthorizeQuery {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     nonce: Option<String>,
+    /// OIDC `prompt`; only `login` is supported (ADR-0029).
+    prompt: Option<String>,
+    /// OIDC `max_age` in seconds.
+    max_age: Option<String>,
+    /// IAM resume threshold carried through the login redirect: the Unix
+    /// seconds the session's login must not predate.
+    auth_after: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -277,8 +286,14 @@ async fn authorize(
     if query.response_type != "code" {
         return oauth_error(StatusCode::BAD_REQUEST, "unsupported_response_type");
     }
-    let return_to = authorize_return_to(&query);
     let now = crate::clock::unix_seconds();
+    let Some(authenticated_after) = i64::try_from(now)
+        .ok()
+        .and_then(|now| authenticated_after(&query, now).ok())
+    else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let return_to = authorize_return_to(&query, authenticated_after);
     let cookie_header = headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
@@ -297,19 +312,56 @@ async fn authorize(
         },
         now: crate::clock::timestamp(now),
         code_expires_at: crate::clock::timestamp(now + AUTHORIZATION_CODE_TTL_SECS),
+        authenticated_after,
     };
     let authorization = state.auth.lock().await.authorize(request);
     match authorization {
         Ok(outcome) => Redirect::to(&outcome.redirect_to).into_response(),
-        Err(AuthApiError::Unauthenticated | AuthApiError::Login(_)) => {
-            login_required(&state, &return_to).await
-        }
+        Err(
+            AuthApiError::Unauthenticated
+            | AuthApiError::Login(_)
+            | AuthApiError::ReauthenticationRequired,
+        ) => login_required(&state, &return_to).await,
         Err(AuthApiError::OAuthProvider(error)) => oauth_provider_error(error),
         Err(_) => oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
 }
 
-fn authorize_return_to(query: &AuthorizeQuery) -> String {
+/// The Unix seconds the authorizing session's login must not predate
+/// (ADR-0029): `now` for `prompt=login`, `now - max_age` for `max_age`, and a
+/// resumed `auth_after`; the strictest applies. Any other `prompt` value or a
+/// malformed number is refused.
+fn authenticated_after(query: &AuthorizeQuery, now: i64) -> Result<Option<i64>, ()> {
+    let mut thresholds = Vec::new();
+    if let Some(prompt) = query.prompt.as_deref() {
+        let mut values = prompt
+            .split(' ')
+            .filter(|value| !value.is_empty())
+            .peekable();
+        if values.peek().is_none() || values.any(|value| value != "login") {
+            return Err(());
+        }
+        thresholds.push(now);
+    }
+    let seconds = |value: &str| -> Result<i64, ()> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        value.parse::<i64>().map_err(|_| ())
+    };
+    if let Some(max_age) = query.max_age.as_deref() {
+        thresholds.push(now.saturating_sub(seconds(max_age)?));
+    }
+    if let Some(auth_after) = query.auth_after.as_deref() {
+        thresholds.push(seconds(auth_after)?);
+    }
+    Ok(thresholds.into_iter().max())
+}
+
+/// The authorize URL to resume after a provider login. `prompt` and `max_age`
+/// are replaced by the computed `auth_after`, so a completed login satisfies
+/// the resumed request instead of demanding another one.
+fn authorize_return_to(query: &AuthorizeQuery, authenticated_after: Option<i64>) -> String {
     let mut encoded = url::form_urlencoded::Serializer::new(String::new());
     encoded
         .append_pair("client_id", &query.client_id)
@@ -328,6 +380,9 @@ fn authorize_return_to(query: &AuthorizeQuery) -> String {
         if let Some(value) = value {
             encoded.append_pair(key, value);
         }
+    }
+    if let Some(after) = authenticated_after {
+        encoded.append_pair("auth_after", &after.to_string());
     }
     format!("/v1/oauth/authorize?{}", encoded.finish())
 }
@@ -783,7 +838,7 @@ mod tests {
         }
     }
 
-    fn configured_auth(providers: &[(&str, &str)]) -> AuthApi {
+    pub(super) fn configured_auth(providers: &[(&str, &str)]) -> AuthApi {
         let issuer = "https://accounts.example";
         let mut auth = AuthApi::new().with_issuer(issuer);
         auth.register_oauth_client(RegisteredClient::public(

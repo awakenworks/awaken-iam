@@ -18,7 +18,7 @@
 //! and the `nonce` echoed from the authorization request to bind the token to the
 //! initiating user agent.
 
-use awaken_iam_contract::Jwks;
+use awaken_iam_contract::{Jwks, UserAuthentication};
 use serde::{Deserialize, Serialize};
 
 use crate::access_token::{AccessTokenAuthority, AccessTokenError, verify_jwt};
@@ -53,6 +53,12 @@ pub struct OidcIdTokenClaims {
     /// when the request carried none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    /// OIDC `auth_time` of the authorizing session's login (ADR-0029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<i64>,
+    /// OIDC `amr` of that login; omitted when unattested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
 }
 
 /// Request to mint an OIDC `id_token` for a redeemed authorization grant.
@@ -71,6 +77,8 @@ pub struct MintIdToken {
     /// OIDC `nonce` to bind into the token, when the authorization request carried
     /// one.
     pub nonce: Option<String>,
+    /// Login evidence of the authorizing session, when it has one.
+    pub authentication: Option<UserAuthentication>,
 }
 
 /// Errors raised while minting an OIDC `id_token`.
@@ -96,6 +104,10 @@ pub async fn mint_id_token(
     if request.exp <= request.iat {
         return Err(IdTokenError::InvalidWindow);
     }
+    let (auth_time, amr) = match request.authentication {
+        Some(login) => (Some(login.auth_time), login.amr),
+        None => (None, Vec::new()),
+    };
     let claims = OidcIdTokenClaims {
         iss: request.iss,
         sub: request.sub,
@@ -103,6 +115,8 @@ pub async fn mint_id_token(
         exp: request.exp,
         iat: request.iat,
         nonce: request.nonce,
+        auth_time,
+        amr,
     };
     Ok(authority.sign_jwt(ID_TOKEN_TYP, &claims).await?)
 }
@@ -137,7 +151,31 @@ mod tests {
             iat: 1_899_996_400,
             exp: 1_900_000_000,
             nonce: Some("nonce-1".into()),
+            authentication: None,
         }
+    }
+
+    #[tokio::test]
+    async fn id_token_carries_the_login_lineage_only_when_present() {
+        let authority = authority();
+        let bare = mint_id_token(&authority, request()).await.expect("mint");
+        let claims = verify_id_token(&bare, &authority.jwks()).expect("verify");
+        assert_eq!((claims.auth_time, claims.amr.len()), (None, 0));
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(bare.split('.').nth(1).unwrap())
+            .unwrap();
+        let json = String::from_utf8(payload).unwrap();
+        assert!(!json.contains("auth_time") && !json.contains("amr"));
+
+        let mut req = request();
+        req.authentication = Some(UserAuthentication {
+            auth_time: 1_899_990_000,
+            amr: vec!["fed".into()],
+        });
+        let token = mint_id_token(&authority, req).await.expect("mint");
+        let claims = verify_id_token(&token, &authority.jwks()).expect("verify");
+        assert_eq!(claims.auth_time, Some(1_899_990_000));
+        assert_eq!(claims.amr, vec!["fed".to_owned()]);
     }
 
     #[tokio::test]
@@ -229,6 +267,8 @@ mod tests {
                 exp: 1_900_000_000,
                 iat: 1_899_996_400,
                 nonce: Some("nonce-1".into()),
+                auth_time: None,
+                amr: Vec::new(),
             })
             .unwrap(),
         );

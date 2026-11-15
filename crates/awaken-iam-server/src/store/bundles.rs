@@ -125,6 +125,11 @@ pub fn bundles() -> Vec<MigrationBundle> {
                     "durable self-hosted access-token signing key",
                     IDENTITY_0008,
                 ),
+                (
+                    9,
+                    "login evidence on downstream OAuth authorization codes",
+                    IDENTITY_0009,
+                ),
             ],
         ),
         bundle(
@@ -389,6 +394,12 @@ CREATE TABLE {prefix}_signing_keys (\
  kid TEXT PRIMARY KEY, \
  seed TEXT NOT NULL, \
  created_at TEXT NOT NULL);";
+
+// OIDC `auth_time`/`amr` of the session that authorized a code (ADR-0029), so
+// a redeemed token keeps its login lineage across replicas. Nullable: codes
+// issued before this step, and codes without a login, redeem without one.
+const IDENTITY_0009: &str = "\
+ALTER TABLE {prefix}_oauth_authorization_codes ADD COLUMN authentication {json};";
 
 // --- iam.authz DDL ---------------------------------------------------------
 //

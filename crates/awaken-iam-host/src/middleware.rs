@@ -38,7 +38,7 @@ use tower::{Layer, Service};
 use awaken_iam_client::IamClient;
 use awaken_iam_contract::{ActionKey, AuthorizationDecision, ScopeRef};
 
-use crate::gate::{AuthReject, IamGate, VerifiedBearer};
+use crate::gate::{AuthReject, IamGate};
 use crate::time::wall_clock_now;
 
 /// Map a route's HTTP method and path to an [`ActionKey`].
@@ -113,6 +113,12 @@ pub struct TokenWorkspace(pub awaken_iam_contract::WorkspaceId);
 /// actor with the subject as its `on_behalf_of` link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenActor(pub awaken_iam_contract::PrincipalRef);
+
+/// When the authenticated Account last logged in (ADR-0029), inserted into
+/// the request extensions for a direct Account credential that carries it.
+/// Handlers copy it into a context-bearing decision that requires `max_age`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenAuthentication(pub awaken_iam_contract::AuthenticationEvidence);
 
 /// Error variants surfaced by the auth middleware as HTTP responses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -257,13 +263,7 @@ where
             {
                 state
                     .gate
-                    .authenticate_session_cookie(cookie, now.clone())
-                    .map(|principal| VerifiedBearer {
-                        principal,
-                        workspace: None,
-                        actor: None,
-                        access_token: None,
-                    })
+                    .authenticate_session_verified(cookie, now.clone())
             } else {
                 return Ok(state.actions.render_auth_error(&AuthError::MissingToken));
             };
@@ -289,6 +289,9 @@ where
             }
             if let Some(workspace) = verified.workspace.clone() {
                 req.extensions_mut().insert(TokenWorkspace(workspace));
+            }
+            if let Some(evidence) = verified.authentication.clone() {
+                req.extensions_mut().insert(TokenAuthentication(evidence));
             }
 
             let method = req.method().clone();

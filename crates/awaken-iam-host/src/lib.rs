@@ -41,7 +41,8 @@ pub use local_browser::{
     require_same_origin,
 };
 pub use middleware::{
-    AuthError, IamAuthLayer, IamAuthService, RouteActions, TokenActor, TokenWorkspace, auth_layer,
+    AuthError, IamAuthLayer, IamAuthService, RouteActions, TokenActor, TokenAuthentication,
+    TokenWorkspace, auth_layer,
 };
 pub use remote::{ConnectError, RemoteHandle, connect_remote, connect_remote_single_attempt};
 

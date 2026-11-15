@@ -94,5 +94,8 @@ pub(super) fn decode_auth_code(row: &SqlRow) -> RepositoryResult<StoredAuthoriza
         nonce: opt(row, 6),
         expires_at: Timestamp(req(row, 7, "oauth_code.expires_at")?),
         consumed_at: opt(row, 8).map(Timestamp),
+        authentication: opt(row, 9)
+            .map(|login| json_decode(&login, "oauth code authentication"))
+            .transpose()?,
     })
 }

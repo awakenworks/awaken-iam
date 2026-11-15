@@ -567,4 +567,65 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn max_age_is_judged_by_the_server_clock_on_the_wire() {
+        // ADR-0029: the caller's `evaluated_at` never decides freshness, and a
+        // stale login is the distinct `reauthentication_required` decision.
+        let ada = PrincipalRef::Account {
+            account_id: awaken_iam_contract::AccountId("ada".into()),
+        };
+        let mut api = AuthzApi::new();
+        api.policy_mut().add_grant(Grant {
+            subject: GrantSubject::Principal(ada.clone()),
+            ..allow_grant("resource.reveal")
+        });
+        let router = authz_router(Arc::new(api));
+        let now = i64::try_from(crate::clock::unix_seconds()).unwrap();
+        let ask = |auth_time: i64| {
+            serde_json::json!({
+                "request": {
+                    "principal": {"kind": "account", "account_id": "ada"},
+                    "action": "resource.reveal",
+                    "scope": {"kind": "global"}
+                },
+                "context": {
+                    "evaluated_at": auth_time * 1000,
+                    "max_age": 300,
+                    "authentication": {"account_id": "ada", "auth_time": auth_time}
+                }
+            })
+        };
+        for (auth_time, expected) in [
+            (now - 30, "allow"),
+            (now - 3_600, "reauthentication_required"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(post("/v1/authorize/resource", ask(auth_time)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let outcome = body_json(response).await;
+            assert_eq!(outcome["decision"], expected, "{outcome}");
+        }
+        let unknown = router
+            .oneshot(post(
+                "/v1/authorize/resource",
+                serde_json::json!({
+                    "request": {
+                        "principal": {"kind": "account", "account_id": "ada"},
+                        "action": "resource.reveal",
+                        "scope": {"kind": "global"}
+                    },
+                    "context": {"max_age": 300, "authentication": {"account_id": "ada"}}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            unknown.status().is_client_error(),
+            "evidence without auth_time is malformed, never accepted"
+        );
+    }
 }

@@ -4,6 +4,24 @@
 
 _(unreleased; no release or publication is implied)_
 
+- Step-up authentication evidence (ADR-0029). Access and ID tokens minted from
+  an authorization code carry OIDC `auth_time` and `amr` of the authorizing
+  session's login; refresh rotation and RFC 8693 exchange copy them unchanged,
+  and credentials without a login lineage carry none. Identity migration 9 adds
+  the nullable `authentication` column to authorization codes.
+- Context-bearing authorization requests accept `max_age` with the verified
+  `authentication` evidence. A permitted outcome with absent, stale, foreign or
+  future evidence becomes the decision `reauthentication_required`; a service or
+  delegated chain is denied with `direct_account_required`.
+- `/v1/oauth/authorize` accepts `prompt=login` and `max_age`, re-entering the
+  provider login and resuming with an `auth_after` threshold.
+- Breaking Rust API: `AuthorizationDecision::ReauthenticationRequired` and
+  `Enforcement::ReauthenticationRequired`; new fields on `AuthorizationContext`,
+  `DelegatedAccessTokenClaims`, `OidcIdTokenClaims`, `MintIdToken`,
+  `RefreshToken`, `MintRefreshToken`, `StoredAuthorizationCode`,
+  `AuthorizedGrant`, `IssueTokenGrant`, `DownstreamAuthorizeRequest` and
+  `VerifiedBearer`; `AuthApiError::ReauthenticationRequired`.
+
 - Browser publication can reserve the existing attachment slot before durable
   binding commit and publish its fixed gateway after ACK without IO or re-lock.
   Dropping the short-lived reservation preserves the prior attachment.

@@ -43,6 +43,8 @@ use constraints::ConstraintMatch;
 mod bindings;
 #[path = "authorization/candidates.rs"]
 mod candidates;
+#[path = "authorization/step_up.rs"]
+mod step_up;
 pub use candidates::ResourceCandidateError;
 
 /// Identifier of a role (a reusable bundle of grants).
@@ -188,6 +190,12 @@ pub enum DecisionReason {
     /// The active authorization profile does not permit this action on the
     /// submitted structural scope kind.
     ScopeKindNotAllowed,
+    /// `max_age` was required and the evidence is absent, foreign, future or
+    /// older than allowed; the person must authenticate again (ADR-0029).
+    ReauthenticationRequired,
+    /// `max_age` was required for a service or delegated chain, which can never
+    /// present a person's own authentication evidence.
+    DirectAccountRequired,
 }
 
 impl DecisionReason {
@@ -201,6 +209,8 @@ impl DecisionReason {
             DecisionReason::DefaultDeny => "default_deny",
             DecisionReason::PrincipalUnresolved => "principal_unresolved",
             DecisionReason::ScopeKindNotAllowed => "scope_kind_not_allowed",
+            DecisionReason::ReauthenticationRequired => "reauthentication_required",
+            DecisionReason::DirectAccountRequired => "direct_account_required",
         }
     }
 }

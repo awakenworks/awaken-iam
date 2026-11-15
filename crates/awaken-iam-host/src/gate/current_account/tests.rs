@@ -99,6 +99,8 @@ fn verified_direct_account_uses_original_bearer_and_observes_current_userinfo_ev
                         sub: "service".into(),
                         subject_kind: AccessTokenSubjectKind::Service,
                     }),
+                    auth_time: None,
+                    amr: Vec::new(),
                 })
                 .await
                 .unwrap(),

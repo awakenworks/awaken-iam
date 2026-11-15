@@ -1,6 +1,7 @@
 use super::*;
 use crate::{DEFAULT_SESSION_COOKIE_NAME, InMemoryStore};
 use awaken_iam_contract::{IdentityProviderConfigId, IdentityProviderKind};
+use awaken_iam_core::{OAuthAuthorizationRequest, TokenRedemption};
 
 /// Deterministic entropy so minted ids and secrets are reproducible.
 #[derive(Clone, Default)]
@@ -899,6 +900,7 @@ async fn issue_grant_for(api: &mut AuthApi<SequentialEntropy>, audience: &str) -
         access_expires_at: 1_900_000_000,
         now: Timestamp("2026-06-19T00:00:00Z".into()),
         refresh_expires_at: Timestamp("2026-07-19T00:00:00Z".into()),
+        authentication: None,
     })
     .await
     .unwrap()
@@ -1263,6 +1265,7 @@ fn downstream_authorize(cookie: &str) -> DownstreamAuthorizeRequest {
         },
         now: Timestamp("2026-06-19T01:00:00Z".into()),
         code_expires_at: Timestamp("2026-06-19T01:05:00Z".into()),
+        authenticated_after: None,
     }
 }
 
@@ -1627,4 +1630,111 @@ async fn userinfo_current_account_http_distinguishes_invalid_identity_from_unava
     let body: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(body["error"], "temporarily_unavailable");
+}
+
+/// Unix seconds of the test login callback (`2026-06-19T00:01:00Z`).
+const LOGIN_AUTH_TIME: i64 = 1_781_827_260;
+
+fn lineage(api: &AuthApi<SequentialEntropy>, token: &str) -> Option<UserAuthentication> {
+    api.verify_delegated_access_token(token)
+        .unwrap()
+        .authentication()
+}
+
+#[tokio::test]
+async fn session_login_lineage_reaches_code_tokens_and_survives_refresh() {
+    // ADR-0029 D2: the authorizing session's completed login is the only
+    // source of `auth_time`. Code redemption stamps it on the access and ID
+    // token; every refresh rotation, at a later wall-clock time, keeps it.
+    let mut api = api();
+    register_downstream_client(&mut api);
+    let (_result, cookie) = logged_in_session(&mut api);
+    let login = UserAuthentication {
+        auth_time: LOGIN_AUTH_TIME,
+        amr: vec!["fed".into()],
+    };
+    let authorized = api.authorize(downstream_authorize(&cookie)).unwrap();
+    let grant = api
+        .redeem_authorization_code(redeem(&code_from_redirect(&authorized.redirect_to)))
+        .await
+        .unwrap();
+    assert_eq!(lineage(&api, &grant.access_token), Some(login.clone()));
+    let identity = crate::verify_id_token(grant.id_token.as_ref().unwrap(), &api.jwks()).unwrap();
+    assert_eq!(identity.auth_time, Some(LOGIN_AUTH_TIME));
+    assert_eq!(identity.amr, login.amr);
+
+    let mut presented = grant.refresh_token;
+    for (step, now) in [(1, "2026-06-20T00:00:00Z"), (2, "2026-06-25T00:00:00Z")] {
+        let refreshed = api
+            .refresh_token_grant(RefreshGrant {
+                presented_refresh_token: presented,
+                issuer: "https://iam.example".into(),
+                issued_at: 1_900_000_000 + step,
+                access_expires_at: 1_900_003_600 + step,
+                now: Timestamp(now.into()),
+                refresh_expires_at: Timestamp("2026-08-19T00:00:00Z".into()),
+            })
+            .await
+            .unwrap();
+        let claims = api
+            .verify_delegated_access_token(&refreshed.access_token)
+            .unwrap();
+        assert_eq!(claims.claims.iat, 1_900_000_000 + step, "iat advances");
+        assert_eq!(claims.authentication(), Some(login.clone()), "never reset");
+        assert_eq!(refreshed.id_token, None);
+        presented = refreshed.refresh_token;
+    }
+}
+
+#[tokio::test]
+async fn grants_without_a_login_never_claim_an_auth_time() {
+    let mut api = api();
+    let grant = issue_grant(&mut api).await;
+    assert_eq!(lineage(&api, &grant.access_token), None);
+    let refreshed = api
+        .refresh_token_grant(RefreshGrant {
+            presented_refresh_token: grant.refresh_token,
+            issuer: "https://iam.example".into(),
+            issued_at: 1_900_000_000,
+            access_expires_at: 1_900_003_600,
+            now: Timestamp("2026-06-20T00:00:00Z".into()),
+            refresh_expires_at: Timestamp("2026-08-19T00:00:00Z".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(lineage(&api, &refreshed.access_token), None);
+    let direct = api.mint_access_token(mint_request()).await.unwrap();
+    assert_eq!(lineage(&api, &direct), None);
+}
+
+#[tokio::test]
+async fn an_authorization_older_than_the_required_login_is_refused() {
+    // ADR-0029 D4: `prompt=login` / `max_age` become a threshold the session's
+    // login must not predate. Equal seconds satisfy it; older never does.
+    let mut api = api();
+    register_downstream_client(&mut api);
+    let (_result, cookie) = logged_in_session(&mut api);
+    let mut stale = downstream_authorize(&cookie);
+    stale.authenticated_after = Some(LOGIN_AUTH_TIME + 1);
+    assert_eq!(
+        api.authorize(stale).unwrap_err(),
+        AuthApiError::ReauthenticationRequired
+    );
+    assert!(
+        !api.audit_log()
+            .iter()
+            .any(|event| matches!(event, AuthAuditEvent::DownstreamCodeIssued { .. })),
+        "no code is issued from a stale login"
+    );
+    let mut fresh = downstream_authorize(&cookie);
+    fresh.authenticated_after = Some(LOGIN_AUTH_TIME);
+    let authorized = api.authorize(fresh).unwrap();
+    let grant = api
+        .redeem_authorization_code(redeem(&code_from_redirect(&authorized.redirect_to)))
+        .await
+        .unwrap();
+    assert_eq!(
+        lineage(&api, &grant.access_token).map(|login| login.auth_time),
+        Some(LOGIN_AUTH_TIME)
+    );
 }

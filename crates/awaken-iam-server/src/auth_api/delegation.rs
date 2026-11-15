@@ -337,7 +337,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             .ok_or(AccessTokenExchangeError::MissingAudience)?;
         let exchange = ExchangeUse::select(&client.token_exchange, &audience)?;
 
-        let subject = self.verified_subject(&request)?;
+        let verified = self.verified_subject(&request)?;
+        let authentication = verified.authentication();
+        let subject = verified.claims;
         if !exchange.accepts_subject_audience(&client.client_id, &subject.aud) {
             return Err(AccessTokenExchangeError::SubjectAudienceMismatch);
         }
@@ -363,6 +365,10 @@ impl<E: EntropySource + Clone> AuthApi<E> {
                 scope: scope.clone(),
             },
             act: act.clone(),
+            // The exchanged token keeps the subject token's login lineage
+            // unchanged; an exchange is never a login (ADR-0029).
+            auth_time: authentication.as_ref().map(|login| login.auth_time),
+            amr: authentication.map(|login| login.amr).unwrap_or_default(),
         };
         let access_token = self
             .tokens
@@ -392,7 +398,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     fn verified_subject(
         &self,
         request: &AccessTokenExchange,
-    ) -> Result<AccessTokenClaims, AccessTokenExchangeError> {
+    ) -> Result<DelegatedAccessTokenClaims, AccessTokenExchangeError> {
         let verified = self
             .verify_delegated_access_token(&request.subject_token)
             .map_err(|error| match error {
@@ -402,7 +408,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         if verified.act.is_some() {
             return Err(AccessTokenExchangeError::NestedDelegation);
         }
-        let subject = verified.claims;
+        let subject = &verified.claims;
         if subject.iss != request.issuer || subject.iat > request.now {
             return Err(AccessTokenExchangeError::SubjectTokenInvalid);
         }
@@ -412,7 +418,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         if subject.subject_kind != AccessTokenSubjectKind::Account {
             return Err(AccessTokenExchangeError::SubjectNotAccount);
         }
-        Ok(subject)
+        Ok(verified)
     }
 }
 

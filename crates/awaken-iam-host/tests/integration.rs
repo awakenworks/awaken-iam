@@ -1058,6 +1058,8 @@ async fn gate_exposes_the_delegation_actor_and_authorizes_conjunctively() {
             sub: "business-service".into(),
             subject_kind: AccessTokenSubjectKind::Service,
         }),
+        auth_time: None,
+        amr: Vec::new(),
     };
     let token = authority.mint_delegated(&delegated).await.expect("mint");
     let verified = handle
@@ -1114,6 +1116,8 @@ async fn middleware_inserts_the_token_actor_extension() {
             sub: "business-service".into(),
             subject_kind: AccessTokenSubjectKind::Service,
         }),
+        auth_time: None,
+        amr: Vec::new(),
     };
     let token = authority.mint_delegated(&delegated).await.expect("mint");
     let app = Router::new()

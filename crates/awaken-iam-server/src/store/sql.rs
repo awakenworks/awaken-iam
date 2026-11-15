@@ -945,10 +945,15 @@ impl<B: SqlConn> OAuthClientRepository for SqlStore<B> {
 impl<B: SqlConn> AuthCodeRepository for SqlStore<B> {
     fn create(&self, code: StoredAuthorizationCode) -> RepositoryResult<()> {
         let scopes = json_encode(&code.scopes, "oauth code scopes")?;
+        let authentication = code
+            .authentication
+            .as_ref()
+            .map(|login| json_encode(login, "oauth code authentication"))
+            .transpose()?;
         let sql = format!(
             "INSERT INTO {t} (code_hash, client_id, redirect_uri, account_id, scopes, \
-             code_challenge, nonce, expires_at, consumed_at) \
-             VALUES (?, ?, ?, ?, ?j, ?, ?, ?, ?)",
+             code_challenge, nonce, expires_at, consumed_at, authentication) \
+             VALUES (?, ?, ?, ?, ?j, ?, ?, ?, ?, ?j)",
             t = self.table("oauth_authorization_codes")
         );
         self.backend.execute(
@@ -963,6 +968,7 @@ impl<B: SqlConn> AuthCodeRepository for SqlStore<B> {
                 code.nonce,
                 p(code.expires_at.0),
                 code.consumed_at.map(|timestamp| timestamp.0),
+                authentication,
             ],
         )?;
         Ok(())
@@ -971,7 +977,8 @@ impl<B: SqlConn> AuthCodeRepository for SqlStore<B> {
     fn get(&self, code_hash: &str) -> RepositoryResult<Option<StoredAuthorizationCode>> {
         let sql = format!(
             "SELECT code_hash, client_id, redirect_uri, account_id, CAST(scopes AS TEXT), \
-             code_challenge, nonce, expires_at, consumed_at FROM {} WHERE code_hash = ?",
+             code_challenge, nonce, expires_at, consumed_at, CAST(authentication AS TEXT) \
+             FROM {} WHERE code_hash = ?",
             self.table("oauth_authorization_codes")
         );
         let rows = self.backend.query(&sql, &[p(code_hash)])?;

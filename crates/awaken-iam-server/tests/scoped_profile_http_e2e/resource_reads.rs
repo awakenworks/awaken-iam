@@ -1008,3 +1008,76 @@ async fn foreign_scoped_declaration_without_native_ownership_is_unavailable_not_
         AuthorizationDecision::Allow
     );
 }
+
+/// ADR-0029 per-item `max_age` in the native scoped batch and scalar routes:
+/// fresh => native Allow; stale => `reauthentication_required`; no `max_age`
+/// => unchanged; a native Deny stays Deny even with stale evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contextual_batch_applies_max_age_per_item_with_the_scalar_outcome() {
+    let (_store, base, token, alice) = setup("step_up_batch").await;
+    let client = reqwest::Client::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let with_login = |mut request: ResourceAuthorizationRequest, auth_time: i64| {
+        request.context.max_age = Some(300);
+        request.context.authentication = Some(awaken_iam_contract::AuthenticationEvidence {
+            account_id: AccountId("reader-alice".into()),
+            auth_time,
+        });
+        request
+    };
+    let owned = resource(alice.clone(), alice.clone());
+    let foreign = resource(alice.clone(), service("another-owner"));
+    let batch = ResourceAuthorizationBatchRequest {
+        mode: ResourceAuthorizationMode::Scoped,
+        requests: vec![
+            with_login(owned.clone(), now - 30),
+            with_login(owned.clone(), now - 3_600),
+            owned,
+            with_login(foreign, now - 3_600),
+        ],
+    };
+    let response = client
+        .post(read_path(&base, "authorize-resources"))
+        .bearer_auth(&token)
+        .json(&batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let result = response
+        .json::<ResourceAuthorizationBatchEvaluation>()
+        .await
+        .unwrap();
+    assert_eq!(
+        result
+            .outcomes
+            .iter()
+            .map(|outcome| (outcome.decision, outcome.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (AuthorizationDecision::Allow, "allowed_by_grant"),
+            (
+                AuthorizationDecision::ReauthenticationRequired,
+                "reauthentication_required"
+            ),
+            (AuthorizationDecision::Allow, "allowed_by_grant"),
+            (AuthorizationDecision::Deny, "default_deny"),
+        ]
+    );
+    for (request, outcome) in batch.requests.iter().zip(&result.outcomes) {
+        let scalar = client
+            .post(read_path(&base, "authorize"))
+            .json(request)
+            .send()
+            .await
+            .unwrap()
+            .json::<AuthorizationOutcome>()
+            .await
+            .unwrap();
+        assert_eq!(scalar.decision, outcome.decision);
+        assert_eq!(scalar.reason, outcome.reason);
+    }
+}

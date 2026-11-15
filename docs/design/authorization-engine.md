@@ -128,6 +128,13 @@ the caller executes the approval (prompt, pause, resume); IAM only decides it. A
 more-specific scope does **not** override a less-specific one; effect precedence
 is the only tie-breaker, which keeps evaluation order-independent.
 
+A context-bearing request may also carry `max_age` and the verified
+`authentication` evidence ([ADR-0029](../adr/0029-step-up-authentication-evidence-and-max-age.md)).
+It applies after the lattice and only withholds a permitted outcome: a stale,
+absent, foreign or future login becomes `reauthentication_required`, and a
+service or delegation chain is denied with `direct_account_required`. The full
+order is `deny > reauthentication_required > require_approval > allow`.
+
 ## Decision trace
 
 Every decision carries an explanation for audit/debug surfaces:

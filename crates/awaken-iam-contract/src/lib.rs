@@ -37,9 +37,9 @@ pub use resource_candidates::{
 mod trust;
 
 pub use resource_authorization::{
-    AuthorizationAccess, AuthorizationAmount, AuthorizationAmountRange, AuthorizationContext,
-    AuthorizationDataScope, AuthorizationPredecessor, GrantConstraint, PermissionBundleMetadata,
-    ResourceAuthorizationRequest, RoleBindingLimit,
+    AuthenticationEvidence, AuthorizationAccess, AuthorizationAmount, AuthorizationAmountRange,
+    AuthorizationContext, AuthorizationDataScope, AuthorizationPredecessor, GrantConstraint,
+    PermissionBundleMetadata, ResourceAuthorizationRequest, RoleBindingLimit,
 };
 
 use serde::{Deserialize, Serialize};
@@ -76,12 +76,13 @@ pub use admin::{
     RoleView, ScopeMembershipQuery, UpdateDirectoryNode,
 };
 pub use identity::{
-    Account, AccountStatus, ApiToken, ApiTokenId, ApiTokenPrefix, ApiTokenView, ExternalIdentity,
-    ExternalIdentityClaims, ExternalIdentityId, ExternalIdentityKey, ExternalSubject,
-    IdentityProviderConfig, IdentityProviderConfigId, IdentityProviderKey, IdentityProviderKind,
-    JsonWebKey, Jwks, OAuthLoginState, OAuthLoginStateId, OpenIdProviderMetadata, RefreshToken,
-    RefreshTokenChainId, RefreshTokenId, RefreshTokenView, Session, SessionId, SessionView,
-    Timestamp, UserInfo, WechatMiniProgramTokenRequest, WechatMiniProgramTokenResponse,
+    AMR_FEDERATED, Account, AccountStatus, ApiToken, ApiTokenId, ApiTokenPrefix, ApiTokenView,
+    ExternalIdentity, ExternalIdentityClaims, ExternalIdentityId, ExternalIdentityKey,
+    ExternalSubject, IdentityProviderConfig, IdentityProviderConfigId, IdentityProviderKey,
+    IdentityProviderKind, JsonWebKey, Jwks, OAuthLoginState, OAuthLoginStateId,
+    OpenIdProviderMetadata, RefreshToken, RefreshTokenChainId, RefreshTokenId, RefreshTokenView,
+    Session, SessionId, SessionView, Timestamp, UserAuthentication, UserInfo,
+    WechatMiniProgramTokenRequest, WechatMiniProgramTokenResponse,
 };
 pub use license::{
     LICENSE_CLAIM_SCHEMA_VERSION, LicenseClaim, LicenseSignature, LicenseVerifyError,
@@ -234,11 +235,14 @@ impl AuthorizationRequest {
 
 /// Authorization decision.
 ///
-/// The decision is three-valued. [`AuthorizationDecision::RequireApproval`] is a
-/// real outcome distinct from allow and deny: IAM decides that the action is
-/// permitted only once an approval step completes, and the caller executes that
-/// approval (prompt, pause, resume). Precedence is
-/// `deny > require_approval > allow > default-deny`.
+/// [`AuthorizationDecision::RequireApproval`] is a real outcome distinct from
+/// allow and deny: IAM decides that the action is permitted only once an
+/// approval step completes, and the caller executes that approval (prompt,
+/// pause, resume). [`AuthorizationDecision::ReauthenticationRequired`] is
+/// returned only for a request carrying `max_age` whose verified authentication
+/// evidence is absent or too old (ADR-0029). Precedence is
+/// `deny > reauthentication_required > require_approval > allow > default-deny`;
+/// only `allow` admits the operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorizationDecision {
@@ -248,6 +252,9 @@ pub enum AuthorizationDecision {
     Deny,
     /// The operation is permitted only after the caller completes an approval.
     RequireApproval,
+    /// The person must authenticate again before the operation can be decided
+    /// as permitted; the stale or missing evidence never admits it.
+    ReauthenticationRequired,
 }
 
 /// Entitlement request for account-tier/product-plan checks.
@@ -311,6 +318,95 @@ mod tests {
         assert_eq!(json, "\"require_approval\"");
         let restored: AuthorizationDecision = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, AuthorizationDecision::RequireApproval);
+    }
+
+    #[test]
+    fn reauthentication_required_is_a_distinct_decision_on_the_wire() {
+        let json = serde_json::to_string(&AuthorizationDecision::ReauthenticationRequired).unwrap();
+        assert_eq!(json, "\"reauthentication_required\"");
+        let restored: AuthorizationDecision = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, AuthorizationDecision::ReauthenticationRequired);
+        assert_ne!(restored, AuthorizationDecision::Deny);
+    }
+
+    #[test]
+    fn step_up_context_is_optional_closed_and_round_trips() {
+        // ADR-0029: older payloads omit both facts; evidence is a closed shape
+        // so a misspelled or extra member cannot be silently dropped.
+        let legacy: AuthorizationContext = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.max_age, None);
+        assert_eq!(legacy.authentication, None);
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"access":"operate"}"#
+        );
+
+        let context = AuthorizationContext {
+            max_age: Some(300),
+            authentication: Some(AuthenticationEvidence {
+                account_id: AccountId("ada".into()),
+                auth_time: 1_900_000_000,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&context).unwrap();
+        assert_eq!(json["max_age"], 300);
+        assert_eq!(json["authentication"]["account_id"], "ada");
+        assert_eq!(json["authentication"]["auth_time"], 1_900_000_000_i64);
+        assert_eq!(
+            serde_json::from_value::<AuthorizationContext>(json).unwrap(),
+            context
+        );
+        assert!(
+            serde_json::from_str::<AuthorizationContext>(
+                r#"{"authentication":{"account_id":"ada","auth_time":1,"acr":"x"}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<AuthorizationContext>(r#"{"max_age":-1}"#).is_err());
+    }
+
+    #[test]
+    fn personal_delegation_tokens_cannot_carry_a_login_time() {
+        // ADR-0029: the personal-delegation family is closed; a payload that
+        // claims a human `auth_time` is not a valid member of it.
+        let claims = serde_json::json!({
+            "iss": "https://iam.example", "aud": "flow", "sub": "ada",
+            "service_id": "svc", "client_id": "client", "grant_id": "pd",
+            "iat": 1, "exp": 2,
+            "binding": {
+                "grant_id": "pd", "action": "flow::read", "scope": {"kind": "global"},
+                "purpose": "read"
+            }
+        });
+        let parsed = serde_json::from_value::<PersonalDelegationTokenClaims>(claims.clone());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let mut with_login = claims;
+        with_login["auth_time"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<PersonalDelegationTokenClaims>(with_login).is_err());
+    }
+
+    #[test]
+    fn user_authentication_omits_empty_amr_and_refresh_tokens_default_to_none() {
+        let evidence = UserAuthentication {
+            auth_time: 7,
+            amr: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&evidence).unwrap(),
+            r#"{"auth_time":7}"#
+        );
+        let federated: UserAuthentication =
+            serde_json::from_str(r#"{"auth_time":7,"amr":["fed"]}"#).unwrap();
+        assert_eq!(federated.amr, vec![AMR_FEDERATED.to_owned()]);
+        let token: RefreshToken = serde_json::from_value(serde_json::json!({
+            "id": "rt", "chain_id": "rtc", "account_id": "ada", "token_hash": "h",
+            "subject": "ada", "audience": "app", "scope": [],
+            "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-02-01T00:00:00Z",
+            "rotated_at": null, "revoked_at": null
+        }))
+        .unwrap();
+        assert_eq!(token.authentication, None);
     }
 
     #[test]

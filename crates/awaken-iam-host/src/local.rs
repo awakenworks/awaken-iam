@@ -36,7 +36,7 @@ pub struct LocalHandle {
     /// API-token minter backed by the OS CSPRNG.
     pub minter: ApiTokenMinter<OsEntropy>,
     /// Shared local IAM state (authz + directory), also held by the gate.
-    state: Arc<Mutex<LocalIamState>>,
+    pub(crate) state: Arc<Mutex<LocalIamState>>,
     /// Cleartext bootstrap admin token.
     pub admin_token: String,
     /// JWT signing authority (present when [`HostConfig::seal_key`] is set).

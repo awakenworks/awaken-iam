@@ -21,7 +21,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use awaken_iam_contract::{AccountId, JsonWebKey, Jwks, PrincipalRef};
+use awaken_iam_contract::{
+    AccountId, AuthenticationEvidence, JsonWebKey, Jwks, PrincipalRef, UserAuthentication,
+};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer as Ed25519Signer, SigningKey, VerifyingKey};
@@ -270,12 +272,54 @@ pub struct DelegatedAccessTokenClaims {
     /// RFC 8693 actor for a delegated token; absent for a direct credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<AccessTokenActor>,
+    /// OIDC `auth_time` (Unix seconds) of the login the token descends from
+    /// (ADR-0029). Absent when the token has no login lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<i64>,
+    /// OIDC `amr` of that login; omitted when unattested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amr: Vec<String>,
 }
 
 impl DelegatedAccessTokenClaims {
+    /// A payload with no actor and the given login lineage. Without
+    /// `authentication` it encodes exactly as [`AccessTokenAuthority::mint`].
+    pub fn direct(claims: AccessTokenClaims, authentication: Option<UserAuthentication>) -> Self {
+        let (auth_time, amr) = match authentication {
+            Some(login) => (Some(login.auth_time), login.amr),
+            None => (None, Vec::new()),
+        };
+        Self {
+            claims,
+            act: None,
+            auth_time,
+            amr,
+        }
+    }
+
     /// The delegated actor in contract principal form, when present.
     pub fn actor_principal(&self) -> Option<PrincipalRef> {
         self.act.as_ref().map(AccessTokenActor::principal)
+    }
+
+    /// The login lineage carried by the token, when it has an `auth_time`.
+    pub fn authentication(&self) -> Option<UserAuthentication> {
+        Some(UserAuthentication {
+            auth_time: self.auth_time?,
+            amr: self.amr.clone(),
+        })
+    }
+
+    /// PDP evidence for a direct Account token only. A delegated (`act`),
+    /// service or lineage-free token yields `None`, so `max_age` fails closed.
+    pub fn account_evidence(&self) -> Option<AuthenticationEvidence> {
+        if self.act.is_some() || self.claims.subject_kind != AccessTokenSubjectKind::Account {
+            return None;
+        }
+        Some(AuthenticationEvidence {
+            account_id: AccountId(self.claims.sub.clone()),
+            auth_time: self.auth_time?,
+        })
     }
 }
 
@@ -785,6 +829,8 @@ mod tests {
                 sub: "business-service".into(),
                 subject_kind: AccessTokenSubjectKind::Service,
             }),
+            auth_time: None,
+            amr: Vec::new(),
         };
         let token = authority.mint_delegated(&delegated).await.unwrap();
         let recovered = verify_delegated_access_token(&token, &jwks).unwrap();
@@ -815,6 +861,97 @@ mod tests {
         let forged = authority.sign_jwt(ACCESS_TOKEN_TYP, &nested).await.unwrap();
         assert_eq!(
             verify_delegated_access_token(&forged, &jwks).unwrap_err(),
+            AccessTokenError::Malformed
+        );
+    }
+
+    fn payload(token: &str) -> serde_json::Value {
+        serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn login_lineage_is_optional_and_absent_lineage_is_byte_identical() {
+        // ADR-0029: a token without evidence encodes exactly as `mint`; a token
+        // with evidence carries OIDC `auth_time`/`amr` and still verifies with
+        // the plain verifier.
+        let authority = AccessTokenAuthority::new(LocalSeedSigner::new("key-1", seed(5)));
+        let jwks = authority.jwks();
+        let plain = authority.mint(&claims("jti-1")).await.unwrap();
+        let bare = authority
+            .mint_delegated(&DelegatedAccessTokenClaims::direct(claims("jti-1"), None))
+            .await
+            .unwrap();
+        assert_eq!(plain, bare);
+        let recovered = verify_delegated_access_token(&bare, &jwks).unwrap();
+        assert_eq!(recovered.authentication(), None);
+        assert_eq!(recovered.account_evidence(), None);
+
+        let login = UserAuthentication {
+            auth_time: 1_899_990_000,
+            amr: vec!["fed".into()],
+        };
+        let token = authority
+            .mint_delegated(&DelegatedAccessTokenClaims::direct(
+                claims("jti-2"),
+                Some(login.clone()),
+            ))
+            .await
+            .unwrap();
+        let json = payload(&token);
+        assert_eq!(json["auth_time"], 1_899_990_000_i64);
+        assert_eq!(json["amr"], serde_json::json!(["fed"]));
+        let recovered = verify_delegated_access_token(&token, &jwks).unwrap();
+        assert_eq!(recovered.authentication(), Some(login));
+        assert_eq!(
+            recovered.account_evidence(),
+            Some(AuthenticationEvidence {
+                account_id: AccountId("acct_1".into()),
+                auth_time: 1_899_990_000,
+            })
+        );
+        assert_eq!(verify_access_token(&token, &jwks).unwrap(), claims("jti-2"));
+    }
+
+    #[test]
+    fn evidence_is_only_offered_for_a_direct_account_token() {
+        let mut delegated = DelegatedAccessTokenClaims::direct(
+            claims("jti"),
+            Some(UserAuthentication {
+                auth_time: 1,
+                amr: Vec::new(),
+            }),
+        );
+        assert!(delegated.account_evidence().is_some());
+        delegated.act = Some(AccessTokenActor {
+            sub: "agent".into(),
+            subject_kind: AccessTokenSubjectKind::Service,
+        });
+        assert_eq!(delegated.account_evidence(), None);
+        assert!(
+            delegated.authentication().is_some(),
+            "lineage stays visible"
+        );
+        delegated.act = None;
+        delegated.claims.subject_kind = AccessTokenSubjectKind::Service;
+        assert_eq!(delegated.account_evidence(), None);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_auth_time_fails_closed() {
+        let authority = AccessTokenAuthority::new(LocalSeedSigner::new("key-1", seed(6)));
+        let forged = serde_json::json!({
+            "iss": "https://iam.example", "sub": "acct_1", "aud": "flow",
+            "exp": 1_900_000_000, "iat": 1_899_999_000, "jti": "jti-bad",
+            "auth_time": "yesterday"
+        });
+        let token = authority.sign_jwt(ACCESS_TOKEN_TYP, &forged).await.unwrap();
+        assert_eq!(
+            verify_delegated_access_token(&token, &authority.jwks()).unwrap_err(),
             AccessTokenError::Malformed
         );
     }

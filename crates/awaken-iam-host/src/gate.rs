@@ -14,11 +14,12 @@ use awaken_iam_client::{
     HttpAuthzTransport, IamClient, IamDecisionError, RemoteError, RemoteIamClient,
 };
 use awaken_iam_contract::{
-    ActionKey, AuthorizationDecision, AuthorizationOutcome, AuthorizationRequest,
-    EntitlementDecision, EntitlementRequest, Jwks, PrincipalRef, ResourceAuthorizationRequest,
-    ScopeRef, Timestamp, TokenIntrospectionRequest, TokenIntrospectionResponse, WorkspaceId,
+    ActionKey, AuthenticationEvidence, AuthorizationContext, AuthorizationDecision,
+    AuthorizationOutcome, AuthorizationRequest, EntitlementDecision, EntitlementRequest, Jwks,
+    PrincipalRef, ResourceAuthorizationRequest, ScopeRef, Timestamp, TokenIntrospectionRequest,
+    TokenIntrospectionResponse, WorkspaceId,
 };
-use awaken_iam_core::{ApiTokenDirectory, IamError, OsEntropy};
+use awaken_iam_core::{ApiTokenDirectory, IamError, OsEntropy, session_authentication};
 use awaken_iam_server::{
     AccessTokenClaims, AuthzApi, SessionGateway, verify_delegated_access_token,
 };
@@ -26,6 +27,8 @@ use awaken_iam_server::{
 use crate::local_browser::LocalBrowserAuthError;
 mod current_account;
 mod scoped;
+#[cfg(test)]
+mod step_up_tests;
 
 type SharedBrowserSessions = Arc<Mutex<SessionGateway<OsEntropy>>>;
 type BrowserSessionAttachmentSlot = Arc<Mutex<Option<SharedBrowserSessions>>>;
@@ -103,6 +106,10 @@ pub struct VerifiedBearer {
     /// Verified access-token claims (audience, scope, `jti`, expiry); `None`
     /// for API tokens, which carry no JWT claims.
     pub access_token: Option<AccessTokenClaims>,
+    /// When this Account last logged in (ADR-0029). Present only for a direct
+    /// Account access token carrying `auth_time` or a live browser session;
+    /// API, service and delegated credentials never carry it.
+    pub authentication: Option<AuthenticationEvidence>,
 }
 
 impl VerifiedBearer {
@@ -112,7 +119,16 @@ impl VerifiedBearer {
             workspace: Some(workspace),
             actor: None,
             access_token: None,
+            authentication: None,
         }
+    }
+
+    /// Require authentication no older than `max_age` seconds for a
+    /// context-bearing decision, supplying this credential's own evidence.
+    /// Without evidence the PDP answers `reauthentication_required`.
+    pub fn require_max_age(&self, context: &mut AuthorizationContext, max_age: u64) {
+        context.max_age = Some(max_age);
+        context.authentication = self.authentication.clone();
     }
 
     /// Build the authorization request for this credential.
@@ -351,6 +367,17 @@ impl IamGate {
         cookie_header: &str,
         now: Timestamp,
     ) -> Result<PrincipalRef, AuthReject> {
+        self.authenticate_session_verified(cookie_header, now)
+            .map(|verified| verified.principal)
+    }
+
+    /// Authenticate a browser session cookie with the session's own login
+    /// evidence (ADR-0029); the session creation time is its `auth_time`.
+    pub fn authenticate_session_verified(
+        &self,
+        cookie_header: &str,
+        now: Timestamp,
+    ) -> Result<VerifiedBearer, AuthReject> {
         let sessions = self
             .browser_sessions
             .lock()
@@ -365,8 +392,17 @@ impl IamGate {
                 IamError::SessionStorageUnavailable => AuthReject::Unavailable,
                 _ => AuthReject::Invalid,
             })?;
-        Ok(PrincipalRef::Account {
-            account_id: view.account_id,
+        Ok(VerifiedBearer {
+            authentication: session_authentication(&view).map(|login| AuthenticationEvidence {
+                account_id: view.account_id.clone(),
+                auth_time: login.auth_time,
+            }),
+            principal: PrincipalRef::Account {
+                account_id: view.account_id,
+            },
+            workspace: None,
+            actor: None,
+            access_token: None,
         })
     }
 
@@ -475,6 +511,7 @@ impl IamGate {
                             workspace,
                             actor: None,
                             access_token: None,
+                            authentication: None,
                         })
                 } else if let Some(jwks) = jwks {
                     self.verify_jwt(token, jwks, now_unix)
@@ -496,6 +533,7 @@ impl IamGate {
         let verified =
             verify_delegated_access_token(token, jwks).map_err(|_| AuthReject::Invalid)?;
         let actor = verified.actor_principal();
+        let authentication = verified.account_evidence();
         let claims = verified.claims;
 
         if claims.exp <= now_unix {
@@ -516,6 +554,7 @@ impl IamGate {
             workspace: None,
             actor,
             access_token: Some(claims),
+            authentication,
         })
     }
 
@@ -697,6 +736,15 @@ impl IamClient for IamGate {
         request: ResourceAuthorizationRequest,
     ) -> Result<AuthorizationOutcome, IamDecisionError> {
         match self.inner.as_ref() {
+            // Open mode verifies no authentication, so it can never attest
+            // the freshness a `max_age` requires (ADR-0029).
+            GateInner::Open if request.context.max_age.is_some() => Ok(AuthorizationOutcome {
+                decision: AuthorizationDecision::Deny,
+                reason: "required_facts_unavailable".into(),
+                matched_grants: Vec::new(),
+                matched_roles: Vec::new(),
+                obligation: None,
+            }),
             GateInner::Open => Ok(AuthorizationOutcome {
                 decision: AuthorizationDecision::Allow,
                 reason: "open_mode".into(),

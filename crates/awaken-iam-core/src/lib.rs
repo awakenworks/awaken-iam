@@ -101,7 +101,10 @@ pub use repositories::{
     seed_roles,
 };
 pub use resource_model::{ResourceEdge, ResourceModel, ResourceTypeDef};
-pub use session::{EstablishSession, IssuedSession, SessionMinter, hash_session_token};
+pub use session::{
+    EstablishSession, IssuedSession, SessionMinter, canonical_unix_seconds, hash_session_token,
+    session_authentication,
+};
 pub use shadow::{DecisionSource, Divergence, ShadowAuthorizer, ShadowOutcome, ShadowReport};
 pub use trust::{NamespaceGrant, NamespaceTrustDirectory, TrustError};
 

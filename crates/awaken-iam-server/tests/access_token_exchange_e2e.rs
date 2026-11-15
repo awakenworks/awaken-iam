@@ -417,6 +417,8 @@ async fn delegation_records_the_service_actor_and_refuses_every_other_shape() {
                 sub: "svc-other".into(),
                 subject_kind: AccessTokenSubjectKind::Service,
             }),
+            auth_time: None,
+            amr: Vec::new(),
         })
         .await
         .unwrap();
@@ -751,4 +753,92 @@ async fn token_endpoint_accepts_client_secret_basic_and_answers_oauth_errors() {
     let (status, _, json) = token_request(&app, Some(&good), "{}".into(), "application/json").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(json["error"], "invalid_request");
+}
+
+/// ADR-0029 lineage decision table for RFC 8693 exchange:
+///
+/// | subject token | exchange | issued token |
+/// |---|---|---|
+/// | carries `auth_time`/`amr` | audience re-target | same `auth_time`/`amr`, direct evidence |
+/// | that re-targeted token | delegated (`act`) | same `auth_time`/`amr`, no direct evidence |
+/// | no lineage | audience re-target | no `auth_time` |
+#[tokio::test]
+async fn exchange_preserves_the_subject_login_and_never_invents_one() {
+    let mut api = configured();
+    let login = awaken_iam_contract::UserAuthentication {
+        auth_time: now() - 3_600,
+        amr: vec!["fed".into()],
+    };
+    let mut subject = claims(
+        "acct_ada",
+        AccessTokenSubjectKind::Account,
+        "enterprise-web",
+    );
+    subject.jti = "jti-login-lineage".into();
+    let spa_token = api
+        .token_authority()
+        .mint_delegated(&DelegatedAccessTokenClaims::direct(
+            subject,
+            Some(login.clone()),
+        ))
+        .await
+        .unwrap();
+    let bare_token = user_token(&mut api, "acct_ada", "enterprise-web", &["flow.read"], 600).await;
+    let (app, shared) = router(api);
+
+    let retarget = |token: String| {
+        let app = app.clone();
+        async move {
+            exchange(
+                &app,
+                &[
+                    ("client_id", "enterprise-web"),
+                    ("subject_token", &token),
+                    ("subject_token_type", ACCESS_TOKEN),
+                    ("audience", "business"),
+                    ("scope", "flow.read"),
+                ],
+            )
+            .await
+        }
+    };
+    let (status, body) = retarget(spa_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let business_token = body["access_token"].as_str().unwrap().to_owned();
+    let retargeted = verified(&shared, &business_token).await;
+    assert_eq!(retargeted.authentication(), Some(login.clone()));
+    assert_eq!(
+        retargeted
+            .account_evidence()
+            .map(|evidence| evidence.auth_time),
+        Some(login.auth_time)
+    );
+
+    let (status, body) = exchange(
+        &app,
+        &[
+            ("client_id", "business"),
+            ("client_secret", BUSINESS_SECRET),
+            ("subject_token", &business_token),
+            ("subject_token_type", ACCESS_TOKEN),
+            ("audience", "flow"),
+            ("scope", "flow.read"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let delegated = verified(&shared, body["access_token"].as_str().unwrap()).await;
+    assert!(delegated.act.is_some());
+    assert_eq!(delegated.authentication(), Some(login));
+    assert_eq!(
+        delegated.account_evidence(),
+        None,
+        "a delegated token never satisfies a person's max_age"
+    );
+
+    let (status, body) = retarget(bare_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bare = verified(&shared, body["access_token"].as_str().unwrap()).await;
+    assert_eq!(bare.auth_time, None);
+    assert!(bare.amr.is_empty());
 }

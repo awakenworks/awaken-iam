@@ -23,7 +23,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use awaken_iam_contract::{
-    AccountId, RefreshToken, RefreshTokenChainId, RefreshTokenId, Timestamp,
+    AccountId, RefreshToken, RefreshTokenChainId, RefreshTokenId, Timestamp, UserAuthentication,
 };
 
 use crate::login::hash_secret;
@@ -61,6 +61,9 @@ pub struct MintRefreshToken {
     pub created_at: Timestamp,
     /// Expiration timestamp; must be strictly after `created_at`.
     pub expires_at: Timestamp,
+    /// Login evidence of the originating session, if any (ADR-0029). Every
+    /// successor in the chain inherits it unchanged.
+    pub authentication: Option<UserAuthentication>,
 }
 
 /// Request to rotate a presented refresh token into its successor.
@@ -128,6 +131,7 @@ impl<E: EntropySource> RefreshTokenMinter<E> {
             expires_at: request.expires_at,
             rotated_at: None,
             revoked_at: None,
+            authentication: request.authentication,
         };
         directory.create(token.clone())?;
         Ok(IssuedRefreshToken {
@@ -200,6 +204,8 @@ impl<E: EntropySource> RefreshTokenMinter<E> {
             expires_at: request.expires_at,
             rotated_at: None,
             revoked_at: None,
+            // A rotation is not a login: the original evidence is preserved.
+            authentication: predecessor.authentication,
         };
         directory.create(successor.clone())?;
         Ok(IssuedRefreshToken {
@@ -369,7 +375,42 @@ mod tests {
             scope: vec!["pack.read".into()],
             created_at: Timestamp("2026-06-19T00:00:00Z".into()),
             expires_at: Timestamp("2026-07-19T00:00:00Z".into()),
+            authentication: None,
         }
+    }
+
+    #[test]
+    fn rotation_preserves_the_original_login_evidence_and_never_invents_one() {
+        let mut minter = RefreshTokenMinter::new(SequentialEntropy::default());
+        let mut dir = RefreshTokenDirectory::new();
+        let evidence = UserAuthentication {
+            auth_time: 1_781_827_200,
+            amr: vec!["fed".into()],
+        };
+        let mut request = mint_request("rt_1", "chain_1");
+        request.authentication = Some(evidence.clone());
+        let mut presented = minter.issue(&mut dir, request).unwrap();
+        for (successor, now) in [
+            ("rt_2", "2026-06-20T00:00:00Z"),
+            ("rt_3", "2026-07-01T00:00:00Z"),
+        ] {
+            presented = minter
+                .rotate(&mut dir, rotate_request(&presented.secret, successor, now))
+                .unwrap();
+            assert_eq!(presented.token.authentication.as_ref(), Some(&evidence));
+            assert_eq!(presented.token.created_at, Timestamp(now.into()));
+        }
+
+        let bare = minter
+            .issue(&mut dir, mint_request("rt_9", "chain_9"))
+            .unwrap();
+        let rotated = minter
+            .rotate(
+                &mut dir,
+                rotate_request(&bare.secret, "rt_10", "2026-06-20T00:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(rotated.token.authentication, None);
     }
 
     fn rotate_request(presented: &str, successor: &str, now: &str) -> RotateRefreshToken {

@@ -477,6 +477,11 @@ fn exercise_every_repository<B: SqlConn>(store: &SqlStore<B>) {
         nonce: Some("nonce".into()),
         expires_at: ts("2026-06-19T00:10:00Z"),
         consumed_at: None,
+        // ADR-0029: the authorizing session's login survives persistence.
+        authentication: Some(awaken_iam_contract::UserAuthentication {
+            auth_time: 1_781_827_260,
+            amr: vec!["fed".into()],
+        }),
     };
     AuthCodeRepository::create(store, code.clone()).unwrap();
     assert_eq!(
@@ -500,6 +505,20 @@ fn exercise_every_repository<B: SqlConn>(store: &SqlStore<B>) {
             .unwrap()
     };
     AuthCodeRepository::create(store, expired).unwrap();
+    let without_login = StoredAuthorizationCode {
+        code_hash: "code-hash-without-login".into(),
+        consumed_at: None,
+        authentication: None,
+        ..AuthCodeRepository::get(store, "code-hash-live")
+            .unwrap()
+            .unwrap()
+    };
+    AuthCodeRepository::create(store, without_login.clone()).unwrap();
+    assert_eq!(
+        AuthCodeRepository::get(store, "code-hash-without-login").unwrap(),
+        Some(without_login),
+        "a NULL login column decodes to no evidence"
+    );
     assert!(
         !AuthCodeRepository::consume_if_live(
             store,

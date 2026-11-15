@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AuthorizationRequest, GrantSubjectRef, PrincipalRef, ScopeRef};
+use crate::{AccountId, AuthorizationRequest, GrantSubjectRef, PrincipalRef, ScopeRef};
 
 /// Add trusted resource facts without changing the legacy authorization DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,27 @@ pub struct AuthorizationContext {
     pub amount: Option<AuthorizationAmount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator: Option<PrincipalRef>,
+    /// Maximum acceptable authentication age in seconds (ADR-0029). Present
+    /// only when the operation requires fresh authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<u64>,
+    /// Authentication evidence of the verified credential, copied by the
+    /// operation owner from IAM-issued claims; never from caller input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<AuthenticationEvidence>,
+}
+
+/// When the Account presenting a verified credential last logged in.
+///
+/// It satisfies `max_age` only for a request whose whole chain is this one
+/// Account. Absent, foreign or future evidence never satisfies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticationEvidence {
+    /// Account the evidence was issued for.
+    pub account_id: AccountId,
+    /// Unix seconds of the completed login (the OIDC `auth_time`).
+    pub auth_time: i64,
 }
 
 /// Closed relationship selectors, independent of a consumer's object model.
