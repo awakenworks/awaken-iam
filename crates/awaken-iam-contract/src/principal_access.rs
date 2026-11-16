@@ -50,3 +50,24 @@ pub struct TeamAccessReceipt {
     /// Policy version after the commit.
     pub version: u64,
 }
+
+/// One principal's membership of one exact Group (ADR-0030), read through
+/// `POST /v1/admin/principal-access/group-membership`. The Group must belong
+/// to the Workspace's Org.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMembershipQuery {
+    pub workspace_id: WorkspaceId,
+    pub group_id: String,
+    pub principal: PrincipalRef,
+}
+
+/// The current roster fact: not a grant, decision or account status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMembership {
+    pub workspace_id: WorkspaceId,
+    pub group_id: String,
+    pub principal: PrincipalRef,
+    pub member: bool,
+}

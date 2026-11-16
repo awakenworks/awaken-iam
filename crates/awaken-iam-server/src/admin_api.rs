@@ -41,8 +41,8 @@ mod privacy;
 mod provisioning;
 pub use grants::GrantBatchStore;
 pub use principal_access::{
-    ACTION_AUTHZ_PROFILE_READ, ACTION_PRINCIPAL_ACCESS_REPLACE, PrincipalAccessStore,
-    TEAM_ACCESS_REPLACED,
+    ACTION_AUTHZ_PROFILE_READ, ACTION_GROUP_MEMBERSHIP_READ, ACTION_PRINCIPAL_ACCESS_REPLACE,
+    PrincipalAccessStore, TEAM_ACCESS_REPLACED,
 };
 pub(crate) use principal_access::{
     TeamAccessCurrent, fence_key, plan_team_access, receipt as team_access_receipt,

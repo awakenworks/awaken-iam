@@ -21,7 +21,10 @@ mod provider;
 mod provision;
 mod refresh_token;
 mod repositories;
-pub use personal_delegation::{PersonalDelegationRepository, validate_personal_consent};
+pub use personal_delegation::{
+    PersonalDelegationRepository, personal_delegation_owner_view, personal_delegation_status,
+    validate_personal_consent,
+};
 mod resource_model;
 mod session;
 mod shadow;

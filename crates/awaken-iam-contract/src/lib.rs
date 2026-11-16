@@ -20,8 +20,9 @@ mod resource_authorization;
 mod resource_candidates;
 pub use personal_delegation::{
     AuthorizePersonalDelegation, CreatePersonalDelegation, ListPersonalDelegations,
-    MintPersonalDelegationToken, PersonalDelegation, PersonalDelegationPage,
-    PersonalDelegationPurpose, PersonalDelegationTarget, PersonalDelegationTokenClaims,
+    MintPersonalDelegationToken, PersonalDelegation, PersonalDelegationOwnerView,
+    PersonalDelegationPage, PersonalDelegationPurpose, PersonalDelegationStatus,
+    PersonalDelegationTarget, PersonalDelegationTokenClaims,
 };
 pub use registered_resource::{
     RegisteredResourceAuthorizationEvaluation, RegisteredResourceAuthorizationRequest,
@@ -45,7 +46,9 @@ pub use resource_authorization::{
 use serde::{Deserialize, Serialize};
 
 mod principal_access;
-pub use principal_access::{AccessFence, TeamAccessReceipt, TeamAccessReplacement};
+pub use principal_access::{
+    AccessFence, GroupMembership, GroupMembershipQuery, TeamAccessReceipt, TeamAccessReplacement,
+};
 mod profile;
 mod profile_publication;
 pub use profile::{

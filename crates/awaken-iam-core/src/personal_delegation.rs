@@ -3,7 +3,7 @@
 use crate::{RepositoryError, RepositoryResult};
 use awaken_iam_contract::{
     AccountId, CreatePersonalDelegation, ListPersonalDelegations, PersonalDelegation,
-    PersonalDelegationPage, ScopeRef,
+    PersonalDelegationOwnerView, PersonalDelegationPage, PersonalDelegationStatus, ScopeRef,
 };
 
 pub trait PersonalDelegationRepository: Send + Sync {
@@ -75,4 +75,114 @@ pub fn validate_personal_consent(
         ));
     }
     Ok(())
+}
+
+/// Lifecycle at `now` (ADR-0030): a revocation outranks the window, and the
+/// window is `[valid_from, valid_until)`.
+pub fn personal_delegation_status(
+    grant: &PersonalDelegation,
+    now: i64,
+) -> PersonalDelegationStatus {
+    if grant.revoked_at.is_some() {
+        PersonalDelegationStatus::Revoked
+    } else if now < grant.consent.valid_from {
+        PersonalDelegationStatus::NotYetEffective
+    } else if now >= grant.consent.valid_until {
+        PersonalDelegationStatus::Expired
+    } else {
+        PersonalDelegationStatus::Active
+    }
+}
+
+/// The owner's view: exact terms and status, without the intent key, the
+/// recipient's service or storage bookkeeping.
+pub fn personal_delegation_owner_view(
+    grant: &PersonalDelegation,
+    now: i64,
+) -> PersonalDelegationOwnerView {
+    PersonalDelegationOwnerView {
+        id: grant.id.clone(),
+        owner: grant.owner.clone(),
+        recipient_client_id: grant.consent.recipient_client_id.clone(),
+        audience: grant.consent.audience.clone(),
+        actions: grant.consent.actions.clone(),
+        scopes: grant.consent.scopes.clone(),
+        valid_from: grant.consent.valid_from,
+        valid_until: grant.consent.valid_until,
+        revoked_at: grant.revoked_at,
+        status: personal_delegation_status(grant, now),
+        observed_at: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awaken_iam_contract::{ActionKey, ProjectId, WorkspaceId};
+
+    fn grant(revoked_at: Option<i64>) -> PersonalDelegation {
+        PersonalDelegation {
+            id: "pd_1".into(),
+            owner: AccountId("ada".into()),
+            service_id: "recipient-service".into(),
+            consent: CreatePersonalDelegation {
+                request_key: "owner-intent".into(),
+                recipient_client_id: "recipient".into(),
+                audience: "flow".into(),
+                actions: vec![ActionKey("a.approve".into())],
+                scopes: vec![ScopeRef::Project {
+                    workspace_id: WorkspaceId("w".into()),
+                    project_id: ProjectId("p".into()),
+                }],
+                valid_from: 100,
+                valid_until: 200,
+            },
+            created_at: 50,
+            revoked_at,
+            version: if revoked_at.is_some() { 2 } else { 1 },
+        }
+    }
+
+    #[test]
+    fn status_orders_revocation_before_the_half_open_window() {
+        use PersonalDelegationStatus::*;
+        for (revoked, now, expected) in [
+            (None, 99, NotYetEffective),
+            (None, 100, Active),
+            (None, 199, Active),
+            (None, 200, Expired),
+            (Some(150), 99, Revoked),
+            (Some(150), 150, Revoked),
+            (Some(150), 250, Revoked),
+        ] {
+            assert_eq!(
+                personal_delegation_status(&grant(revoked), now),
+                expected,
+                "revoked={revoked:?} now={now}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_view_keeps_exact_terms_and_omits_bookkeeping() {
+        let view = personal_delegation_owner_view(&grant(Some(150)), 160);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(wire["status"], "revoked");
+        assert_eq!(wire["revoked_at"], 150);
+        assert_eq!(wire["observed_at"], 160);
+        assert_eq!(wire["actions"], serde_json::json!(["a.approve"]));
+        for hidden in [
+            "request_key",
+            "service_id",
+            "created_at",
+            "version",
+            "consent",
+        ] {
+            assert!(wire.get(hidden).is_none(), "{hidden} must not be exposed");
+        }
+        assert_eq!(
+            serde_json::from_value::<PersonalDelegationOwnerView>(wire).unwrap(),
+            view
+        );
+    }
 }

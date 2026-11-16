@@ -4,12 +4,16 @@
 mod cache;
 #[cfg(feature = "desktop-oauth")]
 mod desktop_oauth;
+mod group_membership;
 #[cfg(feature = "http")]
 mod http;
+mod personal_consent_view;
 mod registered_resource;
 mod resource_projection;
 pub use resource_projection::ResourceProjectionTransport;
 mod remote;
+pub use group_membership::GroupMembershipTransport;
+pub use personal_consent_view::PersonalConsentViewTransport;
 pub use registered_resource::RegisteredResourceAuthzTransport;
 mod scoped_publication;
 pub use scoped_publication::{ScopedProfileConsumer, ScopedProfilePublisher};

@@ -204,6 +204,7 @@ const ADMIN_ROUTES: &[RouteSpec] = &[
     RouteSpec::get("/v1/admin/authz/profiles/{namespace}/active"),
     RouteSpec::post("/v1/admin/principal-access/team-replacements"),
     RouteSpec::get("/v1/admin/principal-access/profiles/{namespace}"),
+    RouteSpec::post("/v1/admin/principal-access/group-membership"),
     RouteSpec::get("/v1/admin/authz/profiles/{namespace}/{revision}"),
     RouteSpec::post("/v1/admin/authz/profiles/{namespace}/{revision}/validate"),
     RouteSpec::post("/v1/admin/authz/profiles/{namespace}/{revision}/activate"),

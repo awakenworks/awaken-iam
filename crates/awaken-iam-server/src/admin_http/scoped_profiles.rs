@@ -152,7 +152,7 @@ fn decode(body: serde_json::Value) -> Result<PrepareScopedAuthorizationProfile, 
 }
 
 #[allow(clippy::result_large_err)]
-fn workspace_org<S: PolicyStore>(
+pub(super) fn workspace_org<S: PolicyStore>(
     guard: &DaemonState<S>,
     workspace: &WorkspaceId,
 ) -> Result<OrgId, Response> {

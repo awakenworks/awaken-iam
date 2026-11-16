@@ -46,9 +46,9 @@ pub use access_token::{
     verify_delegated_access_token, verify_signed_claims,
 };
 pub use admin_api::{
-    ACTION_AUTHZ_PROFILE_READ, ACTION_PRINCIPAL_ACCESS_REPLACE, AdminError, AdminResult,
-    DomainEvent, GrantBatchStore, PolicyAdminApi, PolicyStore, PrincipalAccessStore,
-    TEAM_ACCESS_REPLACED,
+    ACTION_AUTHZ_PROFILE_READ, ACTION_GROUP_MEMBERSHIP_READ, ACTION_PRINCIPAL_ACCESS_REPLACE,
+    AdminError, AdminResult, DomainEvent, GrantBatchStore, PolicyAdminApi, PolicyStore,
+    PrincipalAccessStore, TEAM_ACCESS_REPLACED,
 };
 pub use admin_http::{
     AdminAuthPolicy, DEFAULT_PROFILE_BODY_LIMIT, DaemonState, SharedDaemonState, daemon_router,

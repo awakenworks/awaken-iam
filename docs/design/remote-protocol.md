@@ -40,6 +40,8 @@ Directory methods.
 | `fetch_snapshot` / `fetch_snapshot_since` | `GET /v1/authz/snapshot` |
 | `introspect_token` | `POST /v1/tokens/introspect` |
 | `organization_member_labels` (admin-only, OrgId input; account id and optional display name output) | `POST /v1/admin/memberships/organization-labels` |
+| `GroupMembershipTransport::group_membership` (service with `iam.group_membership.read` at the Workspace; one principal, one Group of the Workspace's Org) | `POST /v1/admin/principal-access/group-membership` |
+| `PersonalConsentViewTransport::personal_delegation_owner_view` (the owner's own direct token for the consent audience, sent instead of the service credential) | `GET /v1/personal-delegations/{id}/owner-view` |
 The independent `DirectoryClient` maps one-to-one to:
 
 | Directory method | HTTP endpoint |
@@ -322,6 +324,7 @@ for the credential-family fence, live checks and original-outcome rule.
 | POST `/v1/personal-delegations/{id}/revoke` | Same direct owner; first stamp retained |
 | POST `/v1/personal-delegations/token` | Registered confidential recipient; exact finite binding |
 | POST `/v1/personal-delegations/inspect` | Same admitted confidential recipient; public descriptor and current revocation |
+| GET `/v1/personal-delegations/{id}/owner-view` | The owner's own direct Account token whose audience is the consent's audience; terms and status only ([ADR-0030](../adr/0030-owner-consent-view-and-exact-group-membership.md)) |
 | POST `/v1/authorize/personal-delegation` | Signed execution binding plus current native owner facts |
 
 The native remote SDK transports the compound decision through the same
@@ -337,6 +340,13 @@ authority is therefore a refusal, not a dependency outage. Connection failures,
 malformed responses, unsupported endpoints and other statuses remain errors;
 hosts must withhold execution on all of them. The SDK uses the preserved numeric
 status, never diagnostic text, and does not cache or re-authorize a rejection.
+
+The owner view and the exact Group membership read (ADR-0030) are separate
+client capabilities. Only the typed refusals `403 personal_delegation_denied`
+and `404 group_not_found` become `None`; every other status, a missing route
+or a malformed or mismatched body is an error, never "not covering" or
+`member: false`. Both responses are `Cache-Control: no-store` and the SDK
+does not cache them.
 
 ## Out of scope
 

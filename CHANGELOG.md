@@ -4,6 +4,21 @@
 
 _(unreleased; no release or publication is implied)_
 
+- Owner consent view and exact Group membership reads (ADR-0030).
+  `GET /v1/personal-delegations/{id}/owner-view` returns one consent's terms
+  and lifecycle status to its owner, authorized by the owner's direct Account
+  token for the consent's audience; other accounts, services, delegated
+  chains and personal-delegation credentials are refused alike.
+  `POST /v1/admin/principal-access/group-membership` answers whether one
+  principal is in one Group of the Workspace's Org, for the administrator or
+  an owned service holding `iam.group_membership.read` at the Workspace; an
+  absent or foreign Group is `404 group_not_found`. Both are `no-store` reads
+  of existing stores with no migration. New contract types
+  `PersonalDelegationOwnerView`, `PersonalDelegationStatus`,
+  `GroupMembershipQuery` and `GroupMembership`; new client capabilities
+  `PersonalConsentViewTransport` and `GroupMembershipTransport`, and
+  `IamGate::personal_delegation_owner_view` / `IamGate::group_membership`.
+
 - Step-up authentication evidence (ADR-0029). Access and ID tokens minted from
   an authorization code carry OIDC `auth_time` and `amr` of the authorizing
   session's login; refresh rotation and RFC 8693 exchange copy them unchanged,

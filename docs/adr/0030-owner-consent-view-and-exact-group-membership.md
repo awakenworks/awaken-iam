@@ -1,7 +1,7 @@
 # ADR-0030 - Owner consent view and exact Group membership reads
 
 - **Status:** Proposed
-- **Implementation:** planned
+- **Implementation:** done
 - **Date:** 2026-11-16
 - **Related:** ADR-0018, ADR-0019, ADR-0023, ADR-0024
 

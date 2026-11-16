@@ -24,6 +24,9 @@ use awaken_iam_server::{
     sqlite_in_memory_store,
 };
 
+#[path = "principal_access_http_e2e/group_membership.rs"]
+mod group_membership;
+
 const NAMESPACE: &str = "awaken.flow.business.w1";
 
 fn at() -> Timestamp {

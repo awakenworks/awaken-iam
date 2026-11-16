@@ -4,12 +4,12 @@ use crate::{PolicyStore, SharedAuthApi, SharedDaemonState};
 use awaken_iam_contract::*;
 use awaken_iam_core::{
     AccountRepository, OAuthClientRepository, PersonalDelegationRepository, RegisteredClient,
-    RepositoryError, validate_personal_consent,
+    RepositoryError, personal_delegation_owner_view, validate_personal_consent,
 };
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -68,6 +68,10 @@ where
     Router::new()
         .route("/v1/personal-delegations", post(create::<S>).get(list::<S>))
         .route("/v1/personal-delegations/{id}", get(read::<S>))
+        .route(
+            "/v1/personal-delegations/{id}/owner-view",
+            get(owner_view::<S>),
+        )
         .route("/v1/personal-delegations/{id}/revoke", post(revoke::<S>))
         .route("/v1/personal-delegations/token", post(token::<S>))
         .route("/v1/personal-delegations/inspect", post(inspect::<S>))
@@ -265,6 +269,45 @@ where
         .filter(|g| g.owner == owner)
         .ok_or_else(denied)?;
     Ok(Json(grant))
+}
+/// ADR-0030: the owner reads one own consent with the direct token they gave
+/// its recipient. Every refusal, including an unknown id, is the same 403.
+async fn owner_view<S>(
+    State(state): State<PersonalState<S>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Failure>
+where
+    S: PersonalDelegationRepository + AccountRepository,
+{
+    let now = crate::clock::unix_seconds() as i64;
+    let verified = state
+        .auth
+        .lock()
+        .await
+        .verify_delegated_access_token(bearer(&headers)?)
+        .map_err(|_| denied())?;
+    let c = verified.claims;
+    if verified.act.is_some()
+        || c.iss != state.issuer
+        || c.iat > now
+        || c.exp <= now
+        || c.subject_kind != crate::AccessTokenSubjectKind::Account
+    {
+        return Err(denied());
+    }
+    let grant = state
+        .store
+        .personal_delegation(&id)
+        .map_err(|_| unavailable())?
+        .filter(|g| g.owner.0 == c.sub && g.consent.audience == c.aud)
+        .ok_or_else(denied)?;
+    current_account(&state, &grant.owner)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(personal_delegation_owner_view(&grant, now)),
+    )
+        .into_response())
 }
 async fn revoke<S>(
     State(state): State<PersonalState<S>>,

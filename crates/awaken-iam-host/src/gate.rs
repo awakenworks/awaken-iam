@@ -220,6 +220,33 @@ impl IamGate {
             .authorize_personal_delegation(&request)
             .map_err(|_| IamDecisionError::Unavailable)
     }
+    /// ADR-0030: the owner's own consent view, read with the owner's direct
+    /// token. `Ok(None)` is IAM's owner refusal; no local or cached substitute.
+    pub fn personal_delegation_owner_view(
+        &self,
+        grant_id: &str,
+        owner_access_token: &str,
+    ) -> Result<Option<awaken_iam_contract::PersonalDelegationOwnerView>, IamDecisionError> {
+        let GateInner::Remote { client, .. } = self.inner.as_ref() else {
+            return Err(IamDecisionError::Unavailable);
+        };
+        client
+            .personal_delegation_owner_view(grant_id, owner_access_token)
+            .map_err(|_| IamDecisionError::Unavailable)
+    }
+    /// ADR-0030: one principal's current membership of one Group. `Ok(None)`
+    /// is an unknown Group, never `member: false`; no local roster substitute.
+    pub fn group_membership(
+        &self,
+        query: &awaken_iam_contract::GroupMembershipQuery,
+    ) -> Result<Option<awaken_iam_contract::GroupMembership>, IamDecisionError> {
+        let GateInner::Remote { client, .. } = self.inner.as_ref() else {
+            return Err(IamDecisionError::Unavailable);
+        };
+        client
+            .group_membership(query)
+            .map_err(|_| IamDecisionError::Unavailable)
+    }
     /// Strict registration has no legacy, open-mode or cached Allow fallback.
     pub fn authorize_registered_resource(
         &self,
@@ -814,6 +841,32 @@ mod registered_tests {
         for gate in [IamGate::open(), local] {
             assert_eq!(
                 gate.authorize_registered_resource(request.clone()),
+                Err(IamDecisionError::Unavailable)
+            );
+        }
+    }
+
+    /// ADR-0030 V13: open and embedded gates cannot answer either read.
+    #[test]
+    fn open_and_embedded_modes_cannot_answer_owner_consent_or_membership() {
+        let query = awaken_iam_contract::GroupMembershipQuery {
+            workspace_id: WorkspaceId("w".into()),
+            group_id: "team".into(),
+            principal: PrincipalRef::Account {
+                account_id: awaken_iam_contract::AccountId("bob".into()),
+            },
+        };
+        let local = IamGate::from_local_state(Arc::new(Mutex::new(LocalIamState {
+            authz: AuthzApi::new(),
+            directory: ApiTokenDirectory::new(),
+        })));
+        for gate in [IamGate::open(), local] {
+            assert_eq!(
+                gate.personal_delegation_owner_view("pd_1", "owner-token"),
+                Err(IamDecisionError::Unavailable)
+            );
+            assert_eq!(
+                gate.group_membership(&query),
                 Err(IamDecisionError::Unavailable)
             );
         }

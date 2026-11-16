@@ -18,6 +18,8 @@ const ISSUER: &str = "https://consent-iam.example";
 const ACTION: &str = "operations.business::models.quote.approve";
 #[path = "personal_delegation_e2e/listing.rs"]
 mod listing;
+#[path = "personal_delegation_e2e/owner_view.rs"]
+mod owner_view;
 #[path = "personal_delegation_e2e/scoped_membership.rs"]
 mod scoped_membership;
 fn now() -> i64 {

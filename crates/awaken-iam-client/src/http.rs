@@ -926,6 +926,8 @@ mod tests {
         Headers(String, Vec<(String, String)>),
         /// Send this status with an empty body (e.g. `500`, `403`).
         Status(u16),
+        /// Send this status with this JSON body (a typed refusal).
+        Body(u16, String),
     }
 
     /// A throwaway single-threaded HTTP/1.1 server that answers a scripted list
@@ -933,7 +935,7 @@ mod tests {
     /// the transport be exercised end to end (request shaping, retry, decode)
     /// with no network dependency and no extra crates.
     pub(super) struct StubServer {
-        addr: String,
+        pub(super) addr: String,
         requests: Arc<std::sync::Mutex<Vec<String>>>,
         handle: Option<thread::JoinHandle<()>>,
     }
@@ -998,6 +1000,10 @@ mod tests {
                         }
                         Reply::Status(code) => format!(
                             "HTTP/1.1 {code} STATUS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        Reply::Body(code, body) => format!(
+                            "HTTP/1.1 {code} STATUS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
                         ),
                     };
                     let _ = stream.write_all(payload.as_bytes());
@@ -1940,5 +1946,6 @@ mod tests {
     }
 }
 
+mod holder_reads;
 mod registered_resource;
 mod resource_projection;

@@ -7,15 +7,21 @@
 //! | C3   | missing or unauthenticated credential        | 401 |
 //! | C4   | token without a recorded owner, of a non-service principal, or without the action | 403 |
 //! | C5   | product Directory credential                 | 403 |
+//!
+//! The group-membership read (ADR-0030) uses the same rules with the action
+//! `iam.group_membership.read` at the Workspace.
 
 use awaken_iam_contract::{
-    ActionKey, ApiToken, AuthorizationDecision, AuthorizationRequest, NamespaceId, PrincipalRef,
-    ScopeRef, TeamAccessReplacement,
+    ActionKey, ApiToken, AuthorizationDecision, AuthorizationRequest, GroupMembershipQuery,
+    NamespaceId, PrincipalRef, ScopeRef, TeamAccessReplacement,
 };
 use awaken_iam_core::{ApiTokenOwnerRepository, ApiTokenRepository, authenticate_stored_api_token};
 
 use super::*;
-use crate::{ACTION_AUTHZ_PROFILE_READ, ACTION_PRINCIPAL_ACCESS_REPLACE, PrincipalAccessStore};
+use crate::{
+    ACTION_AUTHZ_PROFILE_READ, ACTION_GROUP_MEMBERSHIP_READ, ACTION_PRINCIPAL_ACCESS_REPLACE,
+    PrincipalAccessStore,
+};
 
 /// Mount the fenced team access command and the business profile read beside
 /// the generic daemon router. Only stores that persist the fence and API
@@ -32,6 +38,10 @@ where
         .route(
             "/v1/admin/principal-access/profiles/{namespace}",
             get(read_active_profile::<S>),
+        )
+        .route(
+            "/v1/admin/principal-access/group-membership",
+            post(read_group_membership::<S>),
         )
         .with_state(state)
 }
@@ -195,5 +205,46 @@ where
             "the namespace has no active profile",
         ),
         Err(error) => profile_error_response(&error),
+    }
+}
+
+/// ADR-0030: one principal's membership of one Group of the Workspace's Org.
+/// A missing or foreign Group is the same 404; nothing is cached.
+async fn read_group_membership<S>(
+    State(state): State<SharedDaemonState<S>>,
+    headers: HeaderMap,
+    Json(query): Json<GroupMembershipQuery>,
+) -> Response
+where
+    S: PolicyStore + ApiTokenRepository + ApiTokenOwnerRepository,
+{
+    let mut guard = lock(&state);
+    let scope = ScopeRef::Workspace {
+        workspace_id: query.workspace_id.clone(),
+    };
+    if let Err(rejection) = admit(&mut guard, &headers, ACTION_GROUP_MEMBERSHIP_READ, scope) {
+        return rejection;
+    }
+    let org = match super::scoped_profiles::workspace_org(&guard, &query.workspace_id) {
+        Ok(org) => org,
+        Err(rejection) => return rejection,
+    };
+    match guard.admin.group_membership(&org, &query) {
+        Ok(Some(membership)) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(membership),
+        )
+            .into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "group_not_found",
+            "no such Group in this Workspace's organization",
+        ),
+        Err(error @ AdminError::Invalid(_)) => admin_error_response(&error),
+        Err(_) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "group_membership_unavailable",
+            "group membership is unavailable",
+        ),
     }
 }

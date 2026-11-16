@@ -29,6 +29,36 @@ pub struct PersonalDelegation {
     pub version: u64,
 }
 
+/// Lifecycle of one consent at a server observation time (ADR-0030).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalDelegationStatus {
+    Active,
+    NotYetEffective,
+    Expired,
+    Revoked,
+}
+
+/// The owner's own view of one consent (ADR-0030). An observation, never
+/// authority: it carries no recipient service, intent key or credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalDelegationOwnerView {
+    pub id: String,
+    pub owner: AccountId,
+    pub recipient_client_id: String,
+    pub audience: String,
+    pub actions: Vec<ActionKey>,
+    pub scopes: Vec<ScopeRef>,
+    /// Unix seconds; the end is exclusive.
+    pub valid_from: i64,
+    pub valid_until: i64,
+    pub revoked_at: Option<i64>,
+    pub status: PersonalDelegationStatus,
+    /// Server clock at which `status` was evaluated.
+    pub observed_at: i64,
+}
+
 /// A bounded direct-owner inventory query. Unknown selectors are refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -15,7 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use awaken_iam_contract::{
-    AccessFence, OrgId, PrincipalRef, ScopeRef, TeamAccessReceipt, TeamAccessReplacement, Timestamp,
+    AccessFence, GroupMembership, GroupMembershipQuery, OrgId, PrincipalRef, ScopeRef,
+    TeamAccessReceipt, TeamAccessReplacement, Timestamp,
 };
 use awaken_iam_core::{
     ActionPattern, AuditEvent, Effect, Grant, GrantId, GrantSubject, Group, GroupId,
@@ -31,6 +32,9 @@ pub const TEAM_ACCESS_REPLACED: &str = "principal_access.team_replaced";
 pub const ACTION_PRINCIPAL_ACCESS_REPLACE: &str = "iam.principal_access.replace";
 /// IAM action a service account needs at a business namespace to read it.
 pub const ACTION_AUTHZ_PROFILE_READ: &str = "iam.authz_profile.read";
+/// IAM action a service account needs at the Workspace to read one principal's
+/// membership of one Group of the Workspace's Org (ADR-0030).
+pub const ACTION_GROUP_MEMBERSHIP_READ: &str = "iam.group_membership.read";
 
 /// Atomic persistence boundary for one fenced Team access replacement.
 pub trait PrincipalAccessStore: Send + Sync {
@@ -217,6 +221,36 @@ impl<S: PolicyStore + PrincipalAccessStore> PolicyAdminApi<S> {
     }
 }
 
+impl<S: PolicyStore> PolicyAdminApi<S> {
+    /// The current roster fact for one exact Group of `org` (ADR-0030). `None`
+    /// when the Group is absent or belongs to another Org: unknown, never
+    /// `member: false`. Reads the stored roster on every call.
+    pub fn group_membership(
+        &self,
+        org: &OrgId,
+        query: &GroupMembershipQuery,
+    ) -> AdminResult<Option<GroupMembership>> {
+        let bounded = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        if !bounded(&query.workspace_id.0)
+            || !bounded(&query.group_id)
+            || matches!(query.principal, PrincipalRef::ApiToken { .. })
+        {
+            return Err(AdminError::Invalid(
+                "group membership needs a Workspace, a Group id and an account or service".into(),
+            ));
+        }
+        Ok(self
+            .get_group(&GroupId(query.group_id.clone()))?
+            .filter(|group| &group.org == org)
+            .map(|group| GroupMembership {
+                workspace_id: query.workspace_id.clone(),
+                group_id: query.group_id.clone(),
+                principal: query.principal.clone(),
+                member: group.contains(&query.principal),
+            }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +358,83 @@ mod tests {
             .unwrap();
         assert_eq!(rejoin.teams, ["sales"]);
         assert!(GrantRepository::get(&store, &deny.id).unwrap().is_none());
+    }
+
+    /// ADR-0030 V8 on the in-memory store: member, non-member, missing and
+    /// foreign Groups; a later roster change is visible on the next read.
+    #[test]
+    fn group_membership_reads_the_exact_org_roster() {
+        use awaken_iam_core::GroupRepository;
+        let store = crate::InMemoryStore::new();
+        let at = Timestamp("2026-11-16T00:00:00Z".into());
+        let bob = PrincipalRef::Account {
+            account_id: AccountId("bob".into()),
+        };
+        let alice = PrincipalRef::Account {
+            account_id: AccountId("alice".into()),
+        };
+        for (id, org) in [("team-a", "o1"), ("foreign", "o2")] {
+            GroupRepository::upsert(
+                &store,
+                Group {
+                    id: GroupId(id.into()),
+                    org: OrgId(org.into()),
+                    display_name: None,
+                    members: vec![bob.clone()],
+                    created_at: at.clone(),
+                    updated_at: at.clone(),
+                },
+            )
+            .unwrap();
+        }
+        let admin = PolicyAdminApi::new(store.clone());
+        let org = OrgId("o1".into());
+        let ask = |group: &str, principal: &PrincipalRef| GroupMembershipQuery {
+            workspace_id: WorkspaceId("w1".into()),
+            group_id: group.into(),
+            principal: principal.clone(),
+        };
+        let member = admin
+            .group_membership(&org, &ask("team-a", &bob))
+            .unwrap()
+            .unwrap();
+        assert!(member.member);
+        assert_eq!(member.group_id, "team-a");
+        assert!(
+            !admin
+                .group_membership(&org, &ask("team-a", &alice))
+                .unwrap()
+                .unwrap()
+                .member
+        );
+        for unknown in ["missing", "foreign"] {
+            assert_eq!(
+                admin.group_membership(&org, &ask(unknown, &bob)).unwrap(),
+                None,
+                "{unknown} is unknown, never false"
+            );
+        }
+        let mut group = GroupRepository::get(&store, &GroupId("team-a".into()))
+            .unwrap()
+            .unwrap();
+        group.remove_member(&bob);
+        GroupRepository::upsert(&store, group).unwrap();
+        assert!(
+            !admin
+                .group_membership(&org, &ask("team-a", &bob))
+                .unwrap()
+                .unwrap()
+                .member
+        );
+        let token = PrincipalRef::ApiToken {
+            token_id: "t".into(),
+        };
+        for (group, principal) in [("team-a", &token), (" ", &alice)] {
+            assert!(matches!(
+                admin.group_membership(&org, &ask(group, principal)),
+                Err(AdminError::Invalid(_))
+            ));
+        }
     }
 
     #[test]
