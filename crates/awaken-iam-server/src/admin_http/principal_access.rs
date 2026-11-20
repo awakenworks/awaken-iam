@@ -177,6 +177,11 @@ where
         Err(AdminError::AlreadyExists(message)) if message.starts_with("stale_access_fence") => {
             error_response(StatusCode::CONFLICT, "stale_access_fence", &message)
         }
+        Err(AdminError::AlreadyExists(message))
+            if message.starts_with(crate::GROUP_ORG_MISMATCH) =>
+        {
+            error_response(StatusCode::CONFLICT, crate::GROUP_ORG_MISMATCH, &message)
+        }
         Err(error) => admin_error_response(&error),
     }
 }

@@ -204,6 +204,9 @@ async fn scoped_decisions_keep_current_groups_accounts_scope_and_native_effect_c
         },
     )
     .unwrap();
+    // A Group never moves between Orgs (ADR-0031): the id now names a Group
+    // created in another Org.
+    GroupRepository::remove(&store, &group.id).unwrap();
     GroupRepository::upsert(
         &store,
         Group {
@@ -216,6 +219,7 @@ async fn scoped_decisions_keep_current_groups_accounts_scope_and_native_effect_c
         decision(&client, &base, &a).await,
         AuthorizationDecision::Deny
     );
+    GroupRepository::remove(&store, &group.id).unwrap();
     GroupRepository::upsert(&store, group).unwrap();
     for effect in [GrantEffect::RequireApproval, GrantEffect::Deny] {
         let ceiling = GrantSnapshot {

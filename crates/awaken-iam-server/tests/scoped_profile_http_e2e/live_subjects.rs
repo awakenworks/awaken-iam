@@ -288,6 +288,9 @@ async fn account_membership_and_group_ownership_are_live_activation_gates() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // A Group never moves between Orgs (ADR-0031): the id now names a Group
+    // created in another Org.
+    GroupRepository::remove(&store, &group.id).unwrap();
     GroupRepository::upsert(
         &store,
         Group {

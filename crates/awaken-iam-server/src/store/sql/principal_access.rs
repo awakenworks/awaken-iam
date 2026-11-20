@@ -98,10 +98,11 @@ impl<B: SqlConn> PrincipalAccessStore for SqlStore<B> {
             for group in &plan.groups {
                 writes.push(SqlWrite {
                     sql: format!(
-                        "INSERT INTO {t} (id, org_id, display_name, members, created_at, updated_at) \
-                         VALUES (?, ?, ?, ?j, ?, ?) \
+                        "INSERT INTO {t} (id, org_id, display_name, members, created_at, updated_at, revision) \
+                         VALUES (?, ?, ?, ?j, ?, ?, 1) \
                          ON CONFLICT (id) DO UPDATE SET members = excluded.members, \
-                         updated_at = excluded.updated_at",
+                         updated_at = excluded.updated_at, revision = {t}.revision + 1 \
+                         WHERE {t}.org_id = excluded.org_id",
                         t = self.table("groups")
                     ),
                     params: vec![

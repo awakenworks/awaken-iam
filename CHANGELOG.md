@@ -4,6 +4,29 @@
 
 _(unreleased; no release or publication is implied)_
 
+- Tenant-isolated Group administration (ADR-0031). A Group's Org is fixed at
+  creation: `PUT /v1/admin/groups/{id}` naming another Org, and
+  `DELETE /v1/admin/groups/{id}?org_id=` naming another Org, answer
+  `409 org_mismatch`; the raw `GroupRepository::upsert` refuses the same; a
+  team replacement whose managed Group exists in another Org (or whose
+  Workspace has no Org) is refused before any write. Writes are single
+  conditional statements with the audit event and policy version in the same
+  transaction. Authz migration 15 adds a per-Group `revision` (existing Groups
+  start at 1); new `GET /v1/admin/groups/{id}` returns the Group with its
+  revision (`no-store`); update and delete accept an optional
+  `expected_revision` (`409 stale_group_revision`). Absent Groups answer
+  `404 group_not_found`; create and update return `{version, revision}`;
+  `created_at` is kept on replace. Audit details carry
+  `group <id> org <org> revision <n>` and HTTP writes record the administrator
+  credential's fingerprint. Product credentials stay refused on every Group
+  route. New contract types `GroupRecord`, `UpdateGroup`,
+  `GroupDeleteCondition` and `GroupMutationAck`.
+- Breaking Rust API: `DomainEvent::GroupCreated`, `GroupUpdated` and
+  `GroupDeleted` are struct variants with `id`, `org` and `revision`;
+  `PolicyStore` requires `GroupAdministrationStore`. `PolicyAdminApi` gains
+  `create_group_as`, `update_group_as`, `delete_group_as` and `group_record`;
+  the existing group methods keep their signatures.
+
 - Owner consent view and exact Group membership reads (ADR-0030).
   `GET /v1/personal-delegations/{id}/owner-view` returns one consent's terms
   and lifecycle status to its owner, authorized by the owner's direct Account

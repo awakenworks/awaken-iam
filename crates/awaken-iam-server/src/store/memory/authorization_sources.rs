@@ -196,55 +196,6 @@ impl OrgRepository for InMemoryStore {
     }
 }
 
-impl GroupRepository for InMemoryStore {
-    fn get(&self, id: &GroupId) -> RepositoryResult<Option<Group>> {
-        Ok(self.authz.lock().unwrap().groups.get(&id.0).cloned())
-    }
-
-    fn upsert(&self, group: Group) -> RepositoryResult<()> {
-        let mut authz = checked_lock(&self.authz, "authz")?;
-        let mut scopes = vec![ScopeRef::Org {
-            org_id: group.org.clone(),
-        }];
-        if let Some(previous) = authz.groups.get(&group.id.0) {
-            scopes.push(ScopeRef::Org {
-                org_id: previous.org.clone(),
-            });
-        }
-        ensure_admitted(&authz, &scopes, &[group.id.0.clone()])?;
-        let mut fence = checked_lock(&self.fence, "fence")?;
-        let epoch = next_authorization_epoch(*fence)?;
-        authz.groups.insert(group.id.0.clone(), group);
-        fence.epoch = epoch;
-        Ok(())
-    }
-
-    fn list(&self) -> RepositoryResult<Vec<Group>> {
-        Ok(self
-            .authz
-            .lock()
-            .unwrap()
-            .groups
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    fn remove(&self, id: &GroupId) -> RepositoryResult<()> {
-        let mut authz = checked_lock(&self.authz, "authz")?;
-        ensure_admitted(&authz, &[], &[id.0.clone()])?;
-        let mut fence = checked_lock(&self.fence, "fence")?;
-        let epoch = next_authorization_epoch(*fence)?;
-        authz
-            .groups
-            .remove(&id.0)
-            .map(|_| ())
-            .ok_or_else(|| RepositoryError::NotFound(format!("group {} not found", id.0)))?;
-        fence.epoch = epoch;
-        Ok(())
-    }
-}
-
 impl GrantRepository for InMemoryStore {
     fn put(&self, grant: Grant) -> RepositoryResult<()> {
         let mut authz = checked_lock(&self.authz, "authz")?;

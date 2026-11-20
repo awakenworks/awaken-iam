@@ -463,6 +463,55 @@ pub struct GroupView {
     pub updated_at: Timestamp,
 }
 
+/// A Group as `GET /v1/admin/groups/{id}` returns it (ADR-0031): the Group
+/// plus the revision the next conditional update or delete names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRecord {
+    /// The stored Group.
+    #[serde(flatten)]
+    pub group: GroupView,
+    /// Monotonic per-Group revision: 1 at creation, +1 on every roster or
+    /// metadata change.
+    pub revision: u64,
+}
+
+/// Body of `PUT /v1/admin/groups/{id}` (ADR-0031). `group.org` must equal the
+/// stored Group's organization; a Group never moves to another organization.
+/// With `expected_revision` the update applies only at that revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateGroup {
+    /// Replacement display name and members; `id` is taken from the path and
+    /// `created_at` is kept from the stored Group.
+    #[serde(flatten)]
+    pub group: GroupView,
+    /// Revision last read through `GET /v1/admin/groups/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Query of `DELETE /v1/admin/groups/{id}` (ADR-0031). Each present field
+/// conditions the delete.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupDeleteCondition {
+    /// The organization the caller believes owns the Group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<OrgId>,
+    /// Revision last read through `GET /v1/admin/groups/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Acknowledgement of a Group create or update (ADR-0031): the policy
+/// `version` as in [`AdminMutationAck`], plus the Group's new revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMutationAck {
+    /// Monotonic snapshot version after the mutation was applied.
+    pub version: u64,
+    /// The Group's revision after the write.
+    pub revision: u64,
+}
+
 /// Wire shape of a role definition administered through `/v1/admin/roles`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleView {
@@ -643,6 +692,34 @@ mod tests {
         };
         let json = serde_json::to_string(&group).unwrap();
         assert_eq!(serde_json::from_str::<GroupView>(&json).unwrap(), group);
+
+        let record = GroupRecord {
+            group: group.clone(),
+            revision: 3,
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["org"], "acme");
+        assert_eq!(value["revision"], 3);
+        assert_eq!(
+            serde_json::from_value::<GroupRecord>(value).unwrap(),
+            record
+        );
+        let update: UpdateGroup = serde_json::from_value(serde_json::json!({
+            "id": "eng", "org": "acme", "members": [],
+            "created_at": "2026-06-21T00:00:00Z", "updated_at": "2026-06-21T00:00:00Z",
+            "expected_revision": 3
+        }))
+        .unwrap();
+        assert_eq!(update.expected_revision, Some(3));
+        let legacy: UpdateGroup = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (legacy.group, legacy.expected_revision),
+            (group.clone(), None)
+        );
+        assert!(
+            serde_json::from_value::<GroupDeleteCondition>(serde_json::json!({"org": "acme"}))
+                .is_err()
+        );
 
         let role = RoleView {
             id: "publisher".into(),

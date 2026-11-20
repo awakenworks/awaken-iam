@@ -110,6 +110,16 @@ pub(crate) fn plan_team_access(
     for id in &command.managed {
         let wanted = targets.contains(id.as_str());
         let mut group = match current.groups.get(id).cloned().flatten() {
+            // A managed Group must belong to this Workspace's Org (ADR-0031):
+            // a command admitted at one Workspace never edits another Org's
+            // roster, and a Workspace without an Org edits no existing Group.
+            Some(group) if current.workspace_org.as_ref() != Some(&group.org) => {
+                return Err(RepositoryError::Conflict(format!(
+                    "{}: group {id} does not belong to the organization of workspace {}",
+                    super::GROUP_ORG_MISMATCH,
+                    command.workspace_id.0
+                )));
+            }
             Some(group) => group,
             None if wanted => Group {
                 id: GroupId(id.clone()),
@@ -320,6 +330,45 @@ mod tests {
             plan_team_access(&command(&["sales"], 1, "p"), &orphan, &at),
             Err(RepositoryError::NotFound(_))
         ));
+    }
+
+    /// ADR-0031: an existing managed Group of another Org, or any existing
+    /// Group when the Workspace has no Org, refuses the whole command whether
+    /// the principal joins or leaves it.
+    #[test]
+    fn plan_refuses_a_managed_group_of_another_org() {
+        let at = Timestamp("2026-11-20T00:00:00Z".into());
+        let foreign = |org: Option<&str>| {
+            let mut state = current(None);
+            state.groups.insert(
+                "sales".into(),
+                Some(Group {
+                    id: GroupId("sales".into()),
+                    org: OrgId("o2".into()),
+                    display_name: None,
+                    members: vec![PrincipalRef::Account {
+                        account_id: AccountId("alice".into()),
+                    }],
+                    created_at: at.clone(),
+                    updated_at: at.clone(),
+                }),
+            );
+            state.workspace_org = org.map(|org| OrgId(org.into()));
+            state
+        };
+        for (teams, org) in [
+            (&["sales"][..], Some("o1")),
+            (&[][..], Some("o1")),
+            (&["sales"][..], None),
+        ] {
+            assert!(matches!(
+                plan_team_access(&command(teams, 1, "p"), &foreign(org), &at),
+                Err(RepositoryError::Conflict(message))
+                    if message.starts_with(super::super::GROUP_ORG_MISMATCH)
+            ));
+        }
+        let plan = plan_team_access(&command(&[], 1, "p"), &foreign(Some("o2")), &at).unwrap();
+        assert_eq!(plan.groups.len(), 1, "own Org's Group is edited");
     }
 
     /// The in-memory store applies the same table atomically: F1 applies,

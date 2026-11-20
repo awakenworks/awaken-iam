@@ -161,6 +161,9 @@ impl OrgPrivacyRepository for InMemoryStore {
 
         authz.groups.retain(|_, group| &group.org != id);
         authz
+            .group_revisions
+            .retain(|group, _| !group_ids.contains(group));
+        authz
             .invitations
             .retain(|_, invitation| &invitation.org_id != id);
         authz.workspace_orgs.retain(|_, edge| &edge.org_id != id);

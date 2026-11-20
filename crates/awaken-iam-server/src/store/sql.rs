@@ -28,9 +28,9 @@ use awaken_iam_core::{
     AccountIdentityRepository, AccountRepository, ActionPattern, ApiTokenOwnerRepository,
     ApiTokenRepository, AuditEvent, AuditSink, AuthCodeRepository, AuthorizationProfileRepository,
     DirectoryNode, DirectoryRepository, Effect, ExternalIdentityRepository, Grant, GrantId,
-    GrantRepository, GrantSubject, Group, GroupId, GroupRepository, Invitation,
-    InvitationRepository, LoginFlowRepository, OAuthClientRepository, OrgRepository, Organization,
-    Plan, PlanId, PlanRepository, PlanTier, Quota, RateLimit, RegisteredClient, RepositoryError,
+    GrantRepository, GrantSubject, Group, GroupId, Invitation, InvitationRepository,
+    LoginFlowRepository, OAuthClientRepository, OrgRepository, Organization, Plan, PlanId,
+    PlanRepository, PlanTier, Quota, RateLimit, RegisteredClient, RepositoryError,
     RepositoryResult, ResourceEdge, ResourceModelRepository, RoleBinding, RoleBindingRepository,
     RoleDef, RoleId, RoleRepository, SessionRepository, StoredAuthorizationCode,
 };
@@ -42,6 +42,7 @@ use super::{Fence, FenceStore};
 mod admission;
 mod directory;
 mod grants;
+mod groups;
 mod identity_rows;
 mod invitations;
 mod personal_delegation;
@@ -1135,78 +1136,6 @@ impl<B: SqlConn> OrgRepository for SqlStore<B> {
             if transaction.execute(&sql, &[p(id.0.clone())])? == 0 {
                 return Err(RepositoryError::NotFound(format!(
                     "organization {} not found",
-                    id.0
-                )));
-            }
-            Ok(())
-        })
-    }
-}
-
-impl<B: SqlConn> GroupRepository for SqlStore<B> {
-    fn get(&self, id: &GroupId) -> RepositoryResult<Option<Group>> {
-        self.read_group_with(id, |sql, params| self.backend.query(sql, params))
-    }
-
-    fn upsert(&self, group: Group) -> RepositoryResult<()> {
-        self.with_authorization_change(|transaction| {
-            let mut scopes = vec![ScopeRef::Org {
-                org_id: group.org.clone(),
-            }];
-            if let Some(previous) =
-                self.read_group_with(&group.id, |sql, params| transaction.query(sql, params))?
-            {
-                scopes.push(ScopeRef::Org {
-                    org_id: previous.org,
-                });
-            }
-            self.ensure_scope_admission(transaction, &scopes, &[group.id.0.clone()])?;
-
-            let members = json_encode(&group.members, "group members")?;
-            let sql = format!(
-                "INSERT INTO {t} (id, org_id, display_name, members, created_at, updated_at) \
-             VALUES (?, ?, ?, ?j, ?, ?) \
-             ON CONFLICT (id) DO UPDATE SET org_id = excluded.org_id, \
-             display_name = excluded.display_name, members = excluded.members, \
-             created_at = excluded.created_at, updated_at = excluded.updated_at",
-                t = self.table("groups")
-            );
-            transaction.execute(
-                &sql,
-                &[
-                    p(group.id.0),
-                    p(group.org.0),
-                    group.display_name,
-                    p(members),
-                    p(group.created_at.0),
-                    p(group.updated_at.0),
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    fn list(&self) -> RepositoryResult<Vec<Group>> {
-        let sql = format!(
-            "SELECT id, org_id, display_name, CAST(members AS TEXT), created_at, updated_at \
-             FROM {} ORDER BY id",
-            self.table("groups")
-        );
-        self.backend
-            .query(&sql, &[])?
-            .iter()
-            .map(decode_group)
-            .collect()
-    }
-
-    fn remove(&self, id: &GroupId) -> RepositoryResult<()> {
-        self.with_authorization_change(|transaction| {
-            self.ensure_scope_admission(transaction, &[], &[id.0.clone()])?;
-
-            let sql = format!("DELETE FROM {} WHERE id = ?", self.table("groups"));
-            if transaction.execute(&sql, &[p(id.0.clone())])? == 0 {
-                return Err(RepositoryError::NotFound(format!(
-                    "group {} not found",
                     id.0
                 )));
             }

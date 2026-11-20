@@ -24,6 +24,8 @@ use awaken_iam_server::{
     sqlite_in_memory_store,
 };
 
+#[path = "principal_access_http_e2e/foreign_group.rs"]
+mod foreign_group;
 #[path = "principal_access_http_e2e/group_membership.rs"]
 mod group_membership;
 

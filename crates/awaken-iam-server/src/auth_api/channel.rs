@@ -572,7 +572,10 @@ mod tests {
         let mut group = GroupRepository::get(&store, &GroupId("members".into()))
             .unwrap()
             .unwrap();
+        // A Group never moves between Orgs (ADR-0031): the routing id now
+        // names a Group created in another Org.
         group.org = OrgId("foreign".into());
+        GroupRepository::remove(&store, &group.id).unwrap();
         GroupRepository::upsert(&store, group).unwrap();
         assert!(
             api.authenticate_channel("flow-channel", Some("mock-client-secret"), &signed, 1000)

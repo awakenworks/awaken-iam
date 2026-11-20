@@ -185,6 +185,7 @@ pub fn bundles() -> Vec<MigrationBundle> {
                     AUTHZ_0013,
                 ),
                 (14, "bounded owner consent inventory index", AUTHZ_0014),
+                (15, "per-group revision for conditional writes", AUTHZ_0015),
             ],
         ),
         bundle(
@@ -253,6 +254,10 @@ fn bundle(scope: BundleScope, steps: Vec<(i64, &'static str, &'static str)>) -> 
 }
 
 // --- iam.identity DDL ------------------------------------------------------
+// ADR-0031: existing Groups start at revision 1; every later roster or
+// metadata write advances it under a conditional statement.
+const AUTHZ_0015: &str =
+    "ALTER TABLE {prefix}_groups ADD COLUMN revision BIGINT NOT NULL DEFAULT 1;";
 const AUTHZ_0014: &str = "\
 CREATE INDEX {prefix}_personal_delegations_owner_id \
 ON {prefix}_personal_delegations (owner, id);";
@@ -828,18 +833,19 @@ mod tests {
             // either old receipt, and an exact retry below must apply no migration.
             let converged_receipts = backend.applied_versions("iam", "iam.authz").unwrap();
             let privacy = backend.run_migrations("iam", &super::bundles()).unwrap();
-            // migration-allow-edit: this test includes append-only authz 14;
+            // migration-allow-edit: this test includes append-only authz 15;
             // shipped SQL bodies and historical receipt comparisons are unchanged.
             assert_eq!(
                 privacy.len(),
-                5,
-                "only appended privacy, principal-access, personal-consent, scoped-publication and owner-index steps apply"
+                6,
+                "only appended privacy, principal-access, personal-consent, scoped-publication, owner-index and group-revision steps apply"
             );
             let current_receipts = backend.applied_versions("iam", "iam.authz").unwrap();
             assert!(current_receipts.contains_key(&10));
             assert!(current_receipts.contains_key(&12));
             assert!(current_receipts.contains_key(&13));
             assert!(current_receipts.contains_key(&14));
+            assert!(current_receipts.contains_key(&15));
             for version in [8, 9] {
                 assert_eq!(
                     current_receipts[&version], converged_receipts[&version],

@@ -267,6 +267,25 @@ version rather than `404`; consumers therefore use the same guarded admin
 transport in embedded and remote deployments. Global accounts, sessions, and
 append-only audit are outside this Org-scoped command.
 
+### Policy administration: Groups
+
+Group routes accept only the administrator credential; a product credential is
+`403 forbidden` on every one of them ([ADR-0031](../adr/0031-tenant-isolated-group-administration.md)).
+A Group's Org is fixed at creation, and every write is one conditional
+statement with its audit event and policy version.
+
+| Method | Path | Result |
+|---|---|---|
+| `POST` | `/v1/admin/groups` | `GroupView` in; `{version, revision: 1}`; existing id `409 already_exists` |
+| `GET` | `/v1/admin/groups/{id}` | `GroupRecord` (`GroupView` fields plus `revision`), `Cache-Control: no-store`; absent `404 group_not_found` |
+| `PUT` | `/v1/admin/groups/{id}` | `UpdateGroup` (`GroupView` fields plus optional `expected_revision`); `{version, revision}` |
+| `DELETE` | `/v1/admin/groups/{id}?org_id=&expected_revision=` | both query keys optional; `{version}` |
+
+An update whose `org`, or a delete whose `org_id`, differs from the stored Org
+is `409 org_mismatch`; an `expected_revision` other than the stored one is
+`409 stale_group_revision`. Neither changes anything. A caller that reads,
+edits and writes a roster sends the revision it read.
+
 ```text
 transport error / timeout (remote)  -> Deny(reason = iam_unavailable)
 unresolved principal                -> Deny(reason = principal_unresolved)

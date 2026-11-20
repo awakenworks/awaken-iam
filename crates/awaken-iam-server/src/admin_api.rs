@@ -15,6 +15,7 @@
 //! | `DELETE /v1/admin/orgs/{id}` | [`PolicyAdminApi::delete_org`] |
 //! | `GET /v1/admin/orgs` | [`PolicyAdminApi::list_orgs`] |
 //! | `POST /v1/admin/groups` | [`PolicyAdminApi::create_group`] |
+//! | `GET /v1/admin/groups/{id}` | [`PolicyAdminApi::group_record`] |
 //! | `PUT /v1/admin/groups/{id}` | [`PolicyAdminApi::update_group`] |
 //! | `DELETE /v1/admin/groups/{id}` | [`PolicyAdminApi::delete_group`] |
 //! | `POST /v1/admin/roles` | [`PolicyAdminApi::define_role`] |
@@ -35,11 +36,17 @@
 //! here propagates to in-process evaluators on their next poll.
 
 mod grants;
+mod groups;
 mod member_labels;
 mod principal_access;
 mod privacy;
 mod provisioning;
 pub use grants::GrantBatchStore;
+pub use groups::{
+    GROUP_ORG_MISMATCH, GroupAdministrationStore, GroupAudit, GroupCommit, GroupCondition,
+    STALE_GROUP_REVISION, StoredGroup,
+};
+pub(crate) use groups::{org_change_refused, refuse_group_write};
 pub use principal_access::{
     ACTION_AUTHZ_PROFILE_READ, ACTION_GROUP_MEMBERSHIP_READ, ACTION_PRINCIPAL_ACCESS_REPLACE,
     PrincipalAccessStore, TEAM_ACCESS_REPLACED,
@@ -57,8 +64,8 @@ use awaken_iam_contract::{
     WorkspaceId, WorkspaceOrgEdge,
 };
 use awaken_iam_core::{
-    AuditEvent, AuditSink, Grant, GrantId, GrantRepository, Group, GroupId, GroupRepository,
-    Invitation, InvitationRepository, OrgPrivacyRepository, OrgRepository, Organization, PolicySet,
+    AuditEvent, AuditSink, Grant, GrantId, GrantRepository, GroupId, GroupRepository, Invitation,
+    InvitationRepository, OrgPrivacyRepository, OrgRepository, Organization, PolicySet,
     RepositoryError, ResourceEdge, ResourceModelRepository, RoleBinding, RoleBindingRepository,
     RoleDef, RoleId, RoleInvariant, RoleRepository, normalize_invitation_email,
 };
@@ -79,6 +86,7 @@ pub trait PolicyStore:
     + ResourceProvisioningStore
     + OrgPrivacyRepository
     + GroupRepository
+    + GroupAdministrationStore
     + RoleRepository
     + GrantRepository
     + GrantBatchStore
@@ -96,6 +104,7 @@ impl<T> PolicyStore for T where
         + ResourceProvisioningStore
         + OrgPrivacyRepository
         + GroupRepository
+        + GroupAdministrationStore
         + RoleRepository
         + GrantRepository
         + GrantBatchStore
@@ -133,12 +142,26 @@ pub enum DomainEvent {
     OrganizationDeleted(OrgId),
     /// A consumer's resource outbox record committed into the policy graph.
     ResourceProvisioned(String),
-    /// A new group was created.
-    GroupCreated(GroupId),
-    /// An existing group changed (membership or metadata).
-    GroupUpdated(GroupId),
-    /// A group was deleted.
-    GroupDeleted(GroupId),
+    /// A new group was created in `org` at `revision` 1.
+    GroupCreated {
+        id: GroupId,
+        org: OrgId,
+        revision: u64,
+    },
+    /// An existing group changed (membership or metadata). A Group's
+    /// organization never changes, so `org` is both its organization before
+    /// and after the write (ADR-0031).
+    GroupUpdated {
+        id: GroupId,
+        org: OrgId,
+        revision: u64,
+    },
+    /// A group was deleted; `revision` is the one removed.
+    GroupDeleted {
+        id: GroupId,
+        org: OrgId,
+        revision: u64,
+    },
     /// A new role was defined.
     RoleDefined(RoleId),
     /// An existing role's patterns or metadata changed.
@@ -201,9 +224,9 @@ impl DomainEvent {
             DomainEvent::OrganizationUpdated(_) => "org.update",
             DomainEvent::OrganizationDeleted(_) => "org.delete",
             DomainEvent::ResourceProvisioned(_) => "resource.provision",
-            DomainEvent::GroupCreated(_) => "group.create",
-            DomainEvent::GroupUpdated(_) => "group.update",
-            DomainEvent::GroupDeleted(_) => "group.delete",
+            DomainEvent::GroupCreated { .. } => "group.create",
+            DomainEvent::GroupUpdated { .. } => "group.update",
+            DomainEvent::GroupDeleted { .. } => "group.delete",
             DomainEvent::RoleDefined(_) => "role.define",
             DomainEvent::RoleUpdated(_) => "role.update",
             DomainEvent::RoleDeleted(_) => "role.delete",
@@ -229,9 +252,11 @@ impl DomainEvent {
             | DomainEvent::OrganizationUpdated(id)
             | DomainEvent::OrganizationDeleted(id) => format!("org {}", id.0),
             DomainEvent::ResourceProvisioned(key) => format!("resource provision {key}"),
-            DomainEvent::GroupCreated(id)
-            | DomainEvent::GroupUpdated(id)
-            | DomainEvent::GroupDeleted(id) => format!("group {}", id.0),
+            DomainEvent::GroupCreated { id, org, revision }
+            | DomainEvent::GroupUpdated { id, org, revision }
+            | DomainEvent::GroupDeleted { id, org, revision } => {
+                format!("group {} org {} revision {revision}", id.0, org.0)
+            }
             DomainEvent::RoleDefined(id)
             | DomainEvent::RoleUpdated(id)
             | DomainEvent::RoleDeleted(id) => format!("role {}", id.0),
@@ -528,45 +553,6 @@ where
     /// List every organization.
     pub fn list_orgs(&self) -> AdminResult<Vec<Organization>> {
         Ok(OrgRepository::list(&self.store)?)
-    }
-
-    // -- groups -------------------------------------------------------------
-
-    /// Create a group, failing closed when its id already exists.
-    pub fn create_group(&mut self, group: Group, at: Timestamp) -> AdminResult<u64> {
-        if GroupRepository::get(&self.store, &group.id)?.is_some() {
-            return Err(AdminError::AlreadyExists(format!("group {}", group.id.0)));
-        }
-        let id = group.id.clone();
-        GroupRepository::upsert(&self.store, group)?;
-        self.commit(DomainEvent::GroupCreated(id), at)
-    }
-
-    /// Replace an existing group (membership or metadata), failing closed when
-    /// it is absent.
-    pub fn update_group(&mut self, group: Group, at: Timestamp) -> AdminResult<u64> {
-        if GroupRepository::get(&self.store, &group.id)?.is_none() {
-            return Err(AdminError::NotFound(format!("group {}", group.id.0)));
-        }
-        let id = group.id.clone();
-        GroupRepository::upsert(&self.store, group)?;
-        self.commit(DomainEvent::GroupUpdated(id), at)
-    }
-
-    /// Delete a group, failing closed when it is absent.
-    pub fn delete_group(&mut self, id: &GroupId, at: Timestamp) -> AdminResult<u64> {
-        GroupRepository::remove(&self.store, id)?;
-        self.commit(DomainEvent::GroupDeleted(id.clone()), at)
-    }
-
-    /// Resolve a group by id.
-    pub fn get_group(&self, id: &GroupId) -> AdminResult<Option<Group>> {
-        Ok(GroupRepository::get(&self.store, id)?)
-    }
-
-    /// List every group.
-    pub fn list_groups(&self) -> AdminResult<Vec<Group>> {
-        Ok(GroupRepository::list(&self.store)?)
     }
 
     // -- roles --------------------------------------------------------------
@@ -1083,7 +1069,7 @@ mod tests {
     use awaken_iam_contract::{
         AccountId, CreateDirectoryNode, DirectoryNodeId, MoveDirectoryNode, ProductSpaceRef,
     };
-    use awaken_iam_core::{ActionPattern, Effect, GrantSubject};
+    use awaken_iam_core::{ActionPattern, Effect, GrantSubject, Group};
 
     fn at() -> Timestamp {
         Timestamp("2026-06-21T00:00:00Z".into())

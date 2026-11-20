@@ -23,9 +23,10 @@
 //! | `PUT /v1/admin/orgs/{id}` | [`PolicyAdminApi::update_org`] |
 //! | `DELETE /v1/admin/orgs/{id}` | [`PolicyAdminApi::delete_org`] |
 //! | `GET /v1/admin/orgs` | [`PolicyAdminApi::list_orgs`] |
-//! | `POST /v1/admin/groups` | [`PolicyAdminApi::create_group`] |
-//! | `PUT /v1/admin/groups/{id}` | [`PolicyAdminApi::update_group`] |
-//! | `DELETE /v1/admin/groups/{id}` | [`PolicyAdminApi::delete_group`] |
+//! | `POST /v1/admin/groups` | [`PolicyAdminApi::create_group_as`] |
+//! | `GET /v1/admin/groups/{id}` | [`PolicyAdminApi::group_record`] |
+//! | `PUT /v1/admin/groups/{id}` | [`PolicyAdminApi::update_group_as`] |
+//! | `DELETE /v1/admin/groups/{id}` | [`PolicyAdminApi::delete_group_as`] |
 //! | `POST /v1/admin/roles` | [`PolicyAdminApi::define_role`] |
 //! | `GET /v1/admin/roles/{id}` | [`PolicyAdminApi::get_role`] |
 //! | `PUT /v1/admin/roles/{id}` | [`PolicyAdminApi::update_role`] |
@@ -45,6 +46,7 @@
 //! seam is exposed over HTTP only by the standalone daemon.
 
 mod grants;
+mod groups;
 mod member_labels;
 pub use member_labels::organization_member_labels_router;
 mod oauth_clients;
@@ -58,6 +60,7 @@ mod token_introspection;
 pub use scoped_profiles::scoped_profile_router;
 mod resource_provisioning;
 use grants::issue_grants;
+use groups::{create_group, delete_group, get_group, update_group};
 use oauth_clients::{
     deregister_oauth_client, get_oauth_client, list_oauth_clients, register_oauth_client,
     replace_oauth_client_token_exchange, rotate_oauth_client_secret,
@@ -472,7 +475,7 @@ where
         .route("/v1/admin/groups", post(create_group))
         .route(
             "/v1/admin/groups/{id}",
-            put(update_group).delete(delete_group),
+            get(get_group).put(update_group).delete(delete_group),
         )
         .route("/v1/admin/roles", post(define_role))
         .route(
@@ -1124,48 +1127,6 @@ async fn get_directory_revision(
 ) -> Response {
     directory_read(&state, &headers, move |directory| {
         directory.revision(&query.org_id)
-    })
-}
-
-async fn create_group(
-    State(state): State<SharedDaemonState<impl PolicyStore>>,
-    headers: HeaderMap,
-    Json(dto): Json<GroupView>,
-) -> Response {
-    let group = group_from_dto(dto);
-    let delta = PolicyDelta::SetGroupRoster(group.id.clone(), group.members.clone());
-    apply_delta(
-        &state,
-        &headers,
-        move |admin, at| admin.create_group(group, at),
-        Some(delta),
-    )
-}
-
-async fn update_group(
-    State(state): State<SharedDaemonState<impl PolicyStore>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(mut dto): Json<GroupView>,
-) -> Response {
-    dto.id = id;
-    let group = group_from_dto(dto);
-    let delta = PolicyDelta::SetGroupRoster(group.id.clone(), group.members.clone());
-    apply_delta(
-        &state,
-        &headers,
-        move |admin, at| admin.update_group(group, at),
-        Some(delta),
-    )
-}
-
-async fn delete_group(
-    State(state): State<SharedDaemonState<impl PolicyStore>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    apply(&state, &headers, move |admin, at| {
-        admin.delete_group(&GroupId(id), at)
     })
 }
 

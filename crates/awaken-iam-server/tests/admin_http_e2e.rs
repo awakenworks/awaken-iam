@@ -26,6 +26,8 @@ use tower::ServiceExt;
 
 #[path = "admin_http_e2e/freshness.rs"]
 mod freshness;
+#[path = "admin_http_e2e/group_tenancy.rs"]
+mod group_tenancy;
 
 const ADMIN_TOKEN: &str = "admin-secret";
 const AGENTS_TOKEN: &str = "agents-directory-secret";

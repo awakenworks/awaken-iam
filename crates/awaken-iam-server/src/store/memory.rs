@@ -32,6 +32,7 @@ use crate::admin_api::{OrganizationProvisioningStore, ResourceProvisioningStore}
 
 mod authorization_sources;
 mod grants;
+mod groups;
 mod privacy;
 mod profiles;
 use privacy::{edge_admission, ensure_admitted, invitation_admission, provision_admission};
@@ -69,6 +70,8 @@ enum StoredOrganization {
 struct Authz {
     orgs: BTreeMap<String, StoredOrganization>,
     groups: BTreeMap<String, Group>,
+    /// Per-Group revision (ADR-0031); a Group without an entry is at 1.
+    group_revisions: BTreeMap<String, u64>,
     roles: BTreeMap<String, RoleDef>,
     grants: BTreeMap<String, Grant>,
     role_bindings: BTreeMap<String, RoleBinding>,
@@ -795,7 +798,7 @@ impl crate::PrincipalAccessStore for InMemoryStore {
         let mut audits = checked_lock(&self.audit, "audit")?;
         let mut fence = checked_lock(&self.fence, "fence")?;
         for group in &plan.groups {
-            authz.groups.insert(group.id.0.clone(), group.clone());
+            authz.write_group(group.clone())?;
         }
         match plan.suspension {
             Some(true) => {
