@@ -30,3 +30,4 @@
 | [0028](0028-versioned-api-token-verifiers.md) | Versioned API token verifiers | Accepted |
 | [0029](0029-step-up-authentication-evidence-and-max-age.md) | Step-up authentication evidence and `max_age` decisions | Proposed |
 | [0030](0030-owner-consent-view-and-exact-group-membership.md) | Owner consent view and exact Group membership reads | Proposed |
+| [0031](0031-tenant-isolated-group-administration.md) | Tenant-isolated Group administration | Proposed |
