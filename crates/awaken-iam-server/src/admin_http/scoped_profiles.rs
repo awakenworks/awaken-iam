@@ -83,18 +83,16 @@ where
         awaken_iam_contract::ActionKey(action.clone()),
         scope.clone(),
     );
-    let evaluator = super::registered_resource::native_current_evaluator(guard)
-        .map_err(|_| super::scoped_decisions::unavailable())?;
+    let evaluator = &super::registered_resource::native_current_state(guard)
+        .map_err(|_| super::scoped_decisions::unavailable())?
+        .evaluator;
     let decision = evaluator.authorize(&request);
-    let exact = evaluator.snapshot().grants.iter().any(|grant| {
-        grant.action_pattern == action
+    let exact = evaluator.core().policy().grants().iter().any(|grant| {
+        grant.action_pattern.0 == action
             && grant.scope == scope
-            && grant.subject
-                == (GrantSubjectRef::Principal {
-                    principal: principal.clone(),
-                })
-            && grant.effect == GrantEffect::Allow
-            && decision.matched_grants.contains(&grant.id)
+            && grant.subject == awaken_iam_core::GrantSubject::Principal(principal.clone())
+            && grant.effect == awaken_iam_core::Effect::Allow
+            && decision.matched_grants.contains(&grant.id.0)
     });
     if decision.decision != awaken_iam_contract::AuthorizationDecision::Allow || !exact {
         return Err(error_response(
@@ -194,7 +192,11 @@ where
     let org_scope = ScopeRef::Org {
         org_id: org_id.clone(),
     };
-    let group = |id: &str| -> Result<(), Response> {
+    let mut verified_groups = std::collections::HashSet::new();
+    let mut group = |id: &str| -> Result<(), Response> {
+        if verified_groups.contains(id) {
+            return Ok(());
+        }
         let current = guard
             .admin
             .get_group(&awaken_iam_core::GroupId(id.into()))
@@ -206,9 +208,11 @@ where
                 "profile Group does not belong to this organization",
             ));
         }
+        verified_groups.insert(id.to_owned());
         Ok(())
     };
-    let principal = |value: &PrincipalRef| -> Result<(), Response> {
+    let mut verified_accounts = std::collections::HashSet::new();
+    let mut principal = |value: &PrincipalRef| -> Result<(), Response> {
         if !matches!(value, PrincipalRef::Account { .. }) && value != publisher {
             return Err(error_response(
                 StatusCode::FORBIDDEN,
@@ -217,6 +221,9 @@ where
             ));
         }
         if let PrincipalRef::Account { account_id } = value {
+            if verified_accounts.contains(&account_id.0) {
+                return Ok(());
+            }
             let account = AccountRepository::get(guard.admin.store(), account_id)
                 .map_err(|error| admin_error_response(&AdminError::from(error)))?;
             let member = guard
@@ -235,6 +242,7 @@ where
                     "profile account lacks current organization membership",
                 ));
             }
+            verified_accounts.insert(account_id.0.clone());
         }
         Ok(())
     };
@@ -464,7 +472,14 @@ where
         Ok(base) => base,
         Err(error) => return admin_error_response(&error),
     };
-    profile_result(profiles.activate_scoped_publication(&mut guard.authz, &base, &namespace, &key))
+    let result = profiles.activate_scoped_publication(&mut guard.authz, &base, &namespace, &key);
+    let version = guard.authz.policy_version();
+    if result.is_ok() {
+        guard.note_profile_policy_change(version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    profile_result(result)
 }
 
 async fn retire<S>(
@@ -493,11 +508,18 @@ where
         Ok(base) => base,
         Err(error) => return admin_error_response(&error),
     };
-    profile_result(profiles.retire_scoped_publication(
+    let result = profiles.retire_scoped_publication(
         &mut guard.authz,
         &base,
         &WorkspaceId(workspace),
         &NamespaceId(namespace),
         &key,
-    ))
+    );
+    let version = guard.authz.policy_version();
+    if result.is_ok() {
+        guard.note_profile_policy_change(version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    profile_result(result)
 }

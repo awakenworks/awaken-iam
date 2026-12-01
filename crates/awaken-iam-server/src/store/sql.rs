@@ -250,6 +250,22 @@ impl<B: SqlConn> SqlStore<B> {
         query(&sql, &[])?.iter().map(decode_resource_edge).collect()
     }
 
+    fn read_edge_with(
+        &self,
+        resource_type: &str,
+        resource_id: &str,
+        query: impl FnOnce(&str, &[SqlParam]) -> RepositoryResult<Vec<SqlRow>>,
+    ) -> RepositoryResult<Option<ResourceEdge>> {
+        let sql = format!(
+            "SELECT resource_type,resource_id,CAST(parent AS TEXT) FROM {} WHERE resource_type=? AND resource_id=?",
+            self.table("resource_edges")
+        );
+        query(&sql, &[p(resource_type), p(resource_id)])?
+            .first()
+            .map(decode_resource_edge)
+            .transpose()
+    }
+
     fn read_workspace_org_with(
         &self,
         id: &WorkspaceId,

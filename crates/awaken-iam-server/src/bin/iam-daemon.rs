@@ -33,6 +33,9 @@
 //! - `IAM_PROFILE_BODY_LIMIT_BYTES` — largest accepted
 //!   `POST /v1/admin/authz/profiles` body (default 16 MiB, see
 //!   [`DEFAULT_PROFILE_BODY_LIMIT`]); every other route keeps its own limit.
+//! - `IAM_WORKER_THREADS` — Tokio runtime worker thread count (default: host
+//!   parallelism clamped to `2..=8`, preventing excessive per-thread allocator
+//!   arenas on high-core hosts).
 
 #[path = "iam-daemon/oidc_providers.rs"]
 mod oidc_providers;
@@ -54,8 +57,26 @@ use awaken_iam_server::{
 };
 use serde::Deserialize;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+const MIN_DEFAULT_WORKER_THREADS: usize = 2;
+const MAX_DEFAULT_WORKER_THREADS: usize = 8;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(MIN_DEFAULT_WORKER_THREADS);
+    let threads = worker_threads(
+        std::env::var("IAM_WORKER_THREADS").ok().as_deref(),
+        available,
+    )
+    .map_err(std::io::Error::other)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = std::env::var("IAM_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
 
     // Assemble standalone and migrate before binding the socket, so the process
@@ -207,6 +228,20 @@ async fn serve<B: SqlConn + Clone + 'static>(
     Ok(())
 }
 
+/// Resolve `IAM_WORKER_THREADS`; unset or blank clamps `available` to `2..=8`.
+fn worker_threads(raw: Option<&str>, available: usize) -> Result<usize, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(available.clamp(MIN_DEFAULT_WORKER_THREADS, MAX_DEFAULT_WORKER_THREADS)),
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                format!("IAM_WORKER_THREADS must be a positive thread count, got {value:?}")
+            }),
+    }
+}
+
 /// Resolve `IAM_PROFILE_BODY_LIMIT_BYTES`; unset or blank keeps the default.
 fn profile_body_limit(raw: Option<&str>) -> Result<usize, String> {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
@@ -338,6 +373,22 @@ mod tests {
     // `tests/daemon_boot_e2e.rs` over a real socket; the unit tests here only
     // need to prove the parser does not panic and yields a usable policy for
     // every input shape the binary may encounter at boot.
+
+    #[test]
+    fn worker_threads_clamps_default_and_rejects_non_positive_values() {
+        // Unset/blank clamps host parallelism into 2..=8 so 32-core hosts do
+        // not multiply allocator arenas unnecessarily.
+        assert_eq!(worker_threads(None, 1), Ok(2));
+        assert_eq!(worker_threads(None, 4), Ok(4));
+        assert_eq!(worker_threads(None, 32), Ok(8));
+        assert_eq!(worker_threads(Some("  "), 64), Ok(8));
+        assert_eq!(worker_threads(Some("3"), 32), Ok(3));
+        assert_eq!(worker_threads(Some("12"), 32), Ok(12));
+        for invalid in ["0", "-2", "auto"] {
+            let error = worker_threads(Some(invalid), 8).unwrap_err();
+            assert!(error.contains("IAM_WORKER_THREADS"), "{error}");
+        }
+    }
 
     #[test]
     fn profile_body_limit_defaults_and_rejects_non_positive_values() {

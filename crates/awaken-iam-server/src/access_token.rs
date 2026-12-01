@@ -17,7 +17,7 @@
 //! tokens minted just before the rotation still verify) until it is explicitly
 //! [pruned](AccessTokenAuthority::prune), which retires every token it signed.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -664,11 +664,12 @@ fn verify_signature_and_decode<T: DeserializeOwned>(
 /// it expires. The `jti` claim is what makes a token *individually revocable*
 /// before then: IAM records a revoked `jti` here, and any verification routed
 /// through IAM (or a verifier that consults this denylist) rejects it. A token
-/// naturally falls out of relevance once it expires; an operator prunes the
-/// denylist on that cadence.
+/// naturally falls out of relevance once it expires; recording its `exp` via
+/// [`revoke_until`](Self::revoke_until) lets [`prune_expired`](Self::prune_expired)
+/// evict expired entries automatically.
 #[derive(Debug, Default, Clone)]
 pub struct AccessTokenRevocations {
-    revoked: HashSet<String>,
+    revoked: HashMap<String, Option<i64>>,
 }
 
 impl AccessTokenRevocations {
@@ -677,14 +678,41 @@ impl AccessTokenRevocations {
         Self::default()
     }
 
-    /// Revoke a `jti`. Returns whether it was newly added (idempotent).
+    /// Revoke a `jti` without an expiration bound. Returns whether it was newly
+    /// added (idempotent).
     pub fn revoke(&mut self, jti: impl Into<String>) -> bool {
-        self.revoked.insert(jti.into())
+        self.revoked.insert(jti.into(), None).is_none()
+    }
+
+    /// Revoke a `jti` until its JWT `exp` (Unix seconds). Returns whether it
+    /// was newly added (idempotent). Entries revoked with an expiry are evicted
+    /// by [`prune_expired`](Self::prune_expired) once `now >= exp`.
+    pub fn revoke_until(&mut self, jti: impl Into<String>, expires_at_unix_secs: i64) -> bool {
+        let jti = jti.into();
+        if let Some(existing) = self.revoked.get_mut(&jti) {
+            // Never shorten an existing longer or unbounded revocation.
+            if let Some(prev) = *existing {
+                *existing = Some(prev.max(expires_at_unix_secs));
+            }
+            return false;
+        }
+        self.revoked.insert(jti, Some(expires_at_unix_secs));
+        true
+    }
+
+    /// Evict every revocation whose recorded `exp` is at or before
+    /// `now_unix_secs`, returning the number of removed entries. Unbounded
+    /// revocations added via [`revoke`](Self::revoke) are retained.
+    pub fn prune_expired(&mut self, now_unix_secs: i64) -> usize {
+        let before = self.revoked.len();
+        self.revoked
+            .retain(|_, exp| exp.is_none_or(|expiry| expiry > now_unix_secs));
+        before - self.revoked.len()
     }
 
     /// Whether a `jti` has been revoked.
     pub fn is_revoked(&self, jti: &str) -> bool {
-        self.revoked.contains(jti)
+        self.revoked.contains_key(jti)
     }
 
     /// Number of revoked `jti`s currently held.
@@ -700,7 +728,7 @@ impl AccessTokenRevocations {
     /// Drop a `jti` from the denylist (e.g. once the token it named has expired).
     /// Returns whether it was present.
     pub fn forget(&mut self, jti: &str) -> bool {
-        self.revoked.remove(jti)
+        self.revoked.remove(jti).is_some()
     }
 }
 
@@ -1217,5 +1245,22 @@ mod tests {
             verify_access_token("not-a-jwt", &authority.jwks()).unwrap_err(),
             AccessTokenError::Malformed
         );
+    }
+
+    #[test]
+    fn access_token_revocations_prune_expired_entries_and_retain_live_and_unbounded() {
+        let mut revocations = AccessTokenRevocations::new();
+        assert!(revocations.revoke_until("jti-expired", 1_000));
+        assert!(revocations.revoke_until("jti-live", 2_000));
+        assert!(revocations.revoke("jti-unbounded"));
+        // Repeat revoke_until never shortens expiry and returns false.
+        assert!(!revocations.revoke_until("jti-live", 1_100));
+        assert_eq!(revocations.len(), 3);
+
+        assert_eq!(revocations.prune_expired(1_500), 1);
+        assert!(!revocations.is_revoked("jti-expired"));
+        assert!(revocations.is_revoked("jti-live"));
+        assert!(revocations.is_revoked("jti-unbounded"));
+        assert_eq!(revocations.len(), 2);
     }
 }

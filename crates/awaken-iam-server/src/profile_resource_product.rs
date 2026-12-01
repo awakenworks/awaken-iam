@@ -6,13 +6,23 @@ pub(crate) fn ensure_owner<'a>(
     history: impl IntoIterator<Item = &'a AuthorizationProfileDocument>,
     proposed: Option<&ProductId>,
 ) -> RepositoryResult<()> {
-    for document in history {
-        if let Some(owner) = document.resource_product.as_ref() {
-            if Some(owner) != proposed {
-                return Err(RepositoryError::Conflict(
-                    "profile resource product cannot be removed or changed".into(),
-                ));
-            }
+    ensure_owner_products(
+        history
+            .into_iter()
+            .filter_map(|document| document.resource_product.as_ref()),
+        proposed,
+    )
+}
+
+pub(crate) fn ensure_owner_products<'a>(
+    owners: impl IntoIterator<Item = &'a ProductId>,
+    proposed: Option<&ProductId>,
+) -> RepositoryResult<()> {
+    for owner in owners {
+        if Some(owner) != proposed {
+            return Err(RepositoryError::Conflict(
+                "profile resource product cannot be removed or changed".into(),
+            ));
         }
     }
     Ok(())

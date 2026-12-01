@@ -28,6 +28,11 @@ impl<B: SqlConn> SqlStore<B> {
         namespace: &NamespaceId,
         proposed: Option<&ProductId>,
     ) -> RepositoryResult<()> {
+        #[derive(serde::Deserialize)]
+        struct ProfileResourceProductHeader {
+            #[serde(default)]
+            resource_product: Option<ProductId>,
+        }
         let rows = tx.query(
             &format!(
                 "SELECT CAST(document AS TEXT) FROM {} WHERE namespace=?",
@@ -35,16 +40,17 @@ impl<B: SqlConn> SqlStore<B> {
             ),
             &[p(&namespace.0)],
         )?;
-        let documents = rows
-            .iter()
-            .map(|row| {
-                json_decode::<AuthorizationProfileDocument>(
-                    &req(row, 0, "profile history")?,
-                    "profile history",
-                )
-            })
-            .collect::<RepositoryResult<Vec<_>>>()?;
-        crate::profile_resource_product::ensure_owner(&documents, proposed)
+        let mut owners = Vec::new();
+        for row in &rows {
+            let header = json_decode::<ProfileResourceProductHeader>(
+                &req(row, 0, "profile history")?,
+                "profile history",
+            )?;
+            if let Some(owner) = header.resource_product {
+                owners.push(owner);
+            }
+        }
+        crate::profile_resource_product::ensure_owner_products(owners.iter(), proposed)
     }
 
     pub(super) fn registered_resource_projection(

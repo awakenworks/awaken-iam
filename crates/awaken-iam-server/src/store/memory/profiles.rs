@@ -200,6 +200,60 @@ impl AuthorizationProfileRepository for InMemoryStore {
             .collect())
     }
 
+    fn has_published_revision(&self, namespace: &NamespaceId) -> RepositoryResult<bool> {
+        let authz = self.authz.lock().unwrap();
+        if authz.active_profiles.contains_key(&namespace.0) {
+            return Ok(true);
+        }
+        Ok(authz
+            .profiles
+            .iter()
+            .filter(|((owner, _), _)| owner == &namespace.0)
+            .any(|(_, profile)| {
+                matches!(
+                    profile.lifecycle,
+                    ProfileLifecycle::Active | ProfileLifecycle::Retired
+                )
+            }))
+    }
+
+    fn max_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        let authz = self.authz.lock().unwrap();
+        Ok(authz
+            .profiles
+            .keys()
+            .filter(|(owner, _)| owner == &namespace.0)
+            .map(|(_, revision)| *revision)
+            .max())
+    }
+
+    fn active_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        Ok(self
+            .authz
+            .lock()
+            .unwrap()
+            .active_profiles
+            .get(&namespace.0)
+            .copied())
+    }
+
+    fn profile_metadata(
+        &self,
+        namespace: &NamespaceId,
+        revision: u64,
+    ) -> RepositoryResult<Option<(ProfileLifecycle, String)>> {
+        let authz = self.authz.lock().unwrap();
+        let Some(profile) = authz.profiles.get(&(namespace.0.clone(), revision)) else {
+            return Ok(None);
+        };
+        let lifecycle = if authz.active_profiles.get(&namespace.0) == Some(&revision) {
+            ProfileLifecycle::Active
+        } else {
+            profile.lifecycle
+        };
+        Ok(Some((lifecycle, profile.checksum.clone())))
+    }
+
     fn set_profile_lifecycle(
         &self,
         namespace: &NamespaceId,

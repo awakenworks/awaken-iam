@@ -648,7 +648,7 @@ pub struct AuthApi<E: EntropySource + Clone = OsEntropy> {
     trusted_issuers: TrustedIssuerRegistry,
     iam_issuer: String,
     oauth_provider: OAuthAuthorizationServer<E>,
-    audit: Vec<AuthAuditEvent>,
+    audit: crate::BoundedLog<AuthAuditEvent>,
     ids: E,
 }
 
@@ -693,7 +693,17 @@ impl<E: EntropySource + Clone> AuthApi<E> {
 
     /// The accumulated audit trail for this API instance.
     pub fn audit_log(&self) -> &[AuthAuditEvent] {
-        &self.audit
+        self.audit.as_slice()
+    }
+
+    /// Evict expired refresh-token chains (where every token in the chain has
+    /// expired) and expired access-token revocations. Returns `(refresh_removed,
+    /// access_revocations_removed)`.
+    pub fn prune_expired_tokens(&mut self, now: &Timestamp, now_unix_secs: i64) -> (usize, usize) {
+        (
+            self.refresh_tokens.prune_expired(now),
+            self.access_revocations.prune_expired(now_unix_secs),
+        )
     }
 
     /// `GET /v1/auth/providers`: list providers currently enabled for login.
@@ -1215,6 +1225,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: IssueTokenGrant,
     ) -> Result<TokenGrant, AuthApiError> {
+        if self.refresh_tokens.len() >= 256 {
+            self.refresh_tokens.prune_expired(&request.now);
+        }
         let chain_id = RefreshTokenChainId(self.mint_id("rtc"));
         let refresh_token_id = RefreshTokenId(self.mint_id("rt"));
         let issued = self.refresh_minter.issue(
@@ -1271,6 +1284,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: RefreshGrant,
     ) -> Result<TokenGrant, AuthApiError> {
+        if self.refresh_tokens.len() >= 256 {
+            self.refresh_tokens.prune_expired(&request.now);
+        }
         let successor_id = RefreshTokenId(self.mint_id("rt"));
         let rotated = match self.refresh_minter.rotate(
             &mut self.refresh_tokens,
@@ -1418,7 +1434,11 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let Ok(claims) = crate::access_token::verify_access_token(token, &jwks) else {
             return false;
         };
-        self.access_revocations.revoke(claims.jti.clone());
+        if let Some(now_secs) = awaken_iam_core::canonical_unix_seconds(now) {
+            self.access_revocations.prune_expired(now_secs);
+        }
+        self.access_revocations
+            .revoke_until(claims.jti.clone(), claims.exp);
         self.audit.push(AuthAuditEvent::AccessTokenRevoked {
             jti: claims.jti,
             at: now.clone(),
@@ -1512,6 +1532,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             },
         )
         .await?;
+        if self.refresh_tokens.len() >= 256 {
+            self.refresh_tokens.prune_expired(&request.now);
+        }
         let chain_id = RefreshTokenChainId(self.mint_id("rtc"));
         let refresh_token_id = RefreshTokenId(self.mint_id("rt"));
         let issued = self.refresh_minter.issue(

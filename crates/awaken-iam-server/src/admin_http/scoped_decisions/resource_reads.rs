@@ -87,18 +87,14 @@ where
         return rejection;
     }
     guard.with_fresh_state(|state| {
-        let outcomes = request
-            .requests
-            .iter()
-            .map(|item| decide(state, item, Some((&workspace, &namespace))))
-            .collect::<Result<Vec<_>, _>>();
+        let outcomes = evaluate_scoped_batch(state, &workspace, &namespace, &request.requests);
         let Ok(outcomes) = outcomes else {
             return unavailable();
         };
         let Ok(after) = state.admin.store().fence() else {
             return unavailable();
         };
-        if before != after {
+        if before != after || after != state.observed_fence() {
             return unavailable();
         }
         let freshness = crate::authorization_freshness(after);
@@ -114,6 +110,42 @@ where
         )
             .into_response()
     })
+}
+
+fn evaluate_scoped_batch<S: PolicyStore + AccountRepository + AuthorizationProfileRepository>(
+    state: &mut DaemonState<S>,
+    workspace: &WorkspaceId,
+    namespace: &NamespaceId,
+    requests: &[ResourceAuthorizationRequest],
+) -> Result<Vec<AuthorizationOutcome>, Unavailable> {
+    let Some(first) = requests.first() else {
+        return Ok(Vec::new());
+    };
+    let owner = match state.scoped_workspace {
+        Some(lookup) => lookup(state, namespace)?,
+        None => state
+            .profiles
+            .scoped_workspace(namespace)
+            .map_err(|_| Unavailable)?,
+    };
+    if owner.as_ref() != Some(workspace) {
+        return Ok(requests.iter().map(denied).collect());
+    }
+    let Some(policy) = policy_for_request(state, workspace, namespace, first)? else {
+        return Ok(requests.iter().map(denied).collect());
+    };
+    let mut scoped_evaluator = crate::AuthzApi::new();
+    scoped_evaluator.replace_policy_at_version(policy, state.observed_store_version);
+    let inherited_evaluator =
+        &super::super::registered_resource::native_current_state(state)?.evaluator;
+    Ok(requests
+        .iter()
+        .map(|item| {
+            let scoped = scoped_evaluator.authorize_resource(item);
+            let inherited = inherited_evaluator.authorize_resource(item);
+            apply_inherited_ceiling(scoped, inherited)
+        })
+        .collect())
 }
 
 pub(in crate::admin_http) async fn candidates<S>(
@@ -180,7 +212,7 @@ where
 }
 
 fn scoped_plan<S: PolicyStore + AccountRepository + AuthorizationProfileRepository>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     workspace: &WorkspaceId,
     namespace: &NamespaceId,
     request: &ResourceCandidateRequest,

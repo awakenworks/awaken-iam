@@ -194,14 +194,20 @@ impl<S: OutboxStore, T: ProvisionTransport> OutboxRelay<S, T> {
     }
 }
 
+#[derive(Debug, Default)]
+struct InMemoryOutboxState {
+    next_seq: u64,
+    records: Vec<OutboxRecord>,
+}
+
 /// In-memory [`OutboxStore`] for tests and the embedded/single-process arm.
 ///
 /// Records are kept in append order behind a mutex; sequence numbers are a
 /// 1-based counter that never reuses a value, so a delivered record's slot is
-/// never recycled.
+/// never recycled even after delivered entries are pruned.
 #[derive(Debug, Default)]
 pub struct InMemoryOutbox {
-    inner: std::sync::Mutex<Vec<OutboxRecord>>,
+    inner: std::sync::Mutex<InMemoryOutboxState>,
 }
 
 impl InMemoryOutbox {
@@ -212,15 +218,31 @@ impl InMemoryOutbox {
 
     /// Snapshot every record, delivered and pending, in sequence order.
     pub fn records(&self) -> Vec<OutboxRecord> {
-        self.inner.lock().expect("outbox mutex poisoned").clone()
+        self.inner
+            .lock()
+            .expect("outbox mutex poisoned")
+            .records
+            .clone()
+    }
+
+    /// Drop delivered records from memory without recycling sequence numbers.
+    /// Returns the number of records evicted.
+    pub fn prune_delivered(&self) -> usize {
+        let mut state = self.inner.lock().expect("outbox mutex poisoned");
+        let before = state.records.len();
+        state
+            .records
+            .retain(|record| record.status != OutboxStatus::Delivered);
+        before - state.records.len()
     }
 }
 
 impl OutboxStore for InMemoryOutbox {
     fn enqueue(&self, provision: ResourceProvision) -> Result<u64, OutboxError> {
-        let mut records = self.inner.lock().expect("outbox mutex poisoned");
-        let seq = records.len() as u64 + 1;
-        records.push(OutboxRecord {
+        let mut state = self.inner.lock().expect("outbox mutex poisoned");
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        state.records.push(OutboxRecord {
             seq,
             provision,
             status: OutboxStatus::Pending,
@@ -229,8 +251,9 @@ impl OutboxStore for InMemoryOutbox {
     }
 
     fn pending(&self) -> Result<Vec<OutboxRecord>, OutboxError> {
-        let records = self.inner.lock().expect("outbox mutex poisoned");
-        Ok(records
+        let state = self.inner.lock().expect("outbox mutex poisoned");
+        Ok(state
+            .records
             .iter()
             .filter(|record| record.status == OutboxStatus::Pending)
             .cloned()
@@ -238,8 +261,9 @@ impl OutboxStore for InMemoryOutbox {
     }
 
     fn mark_delivered(&self, seq: u64) -> Result<(), OutboxError> {
-        let mut records = self.inner.lock().expect("outbox mutex poisoned");
-        let record = records
+        let mut state = self.inner.lock().expect("outbox mutex poisoned");
+        let record = state
+            .records
             .iter_mut()
             .find(|record| record.seq == seq)
             .ok_or(OutboxError::NotFound(seq))?;
@@ -432,6 +456,20 @@ mod tests {
         assert_eq!(store.pending().unwrap().len(), 1);
         assert_eq!(store.pending().unwrap()[0].seq, 2);
         assert_eq!(store.mark_delivered(99), Err(OutboxError::NotFound(99)));
+    }
+
+    #[test]
+    fn in_memory_store_prune_delivered_evicts_delivered_without_recycling_seq() {
+        let store = InMemoryOutbox::new();
+        assert_eq!(store.enqueue(provision("a", 1)).unwrap(), 1);
+        assert_eq!(store.enqueue(provision("b", 2)).unwrap(), 2);
+        store.mark_delivered(1).unwrap();
+        assert_eq!(store.prune_delivered(), 1);
+        assert_eq!(store.records().len(), 1);
+        assert_eq!(store.records()[0].seq, 2);
+        // Next sequence number must keep advancing (3, never 2).
+        assert_eq!(store.enqueue(provision("c", 3)).unwrap(), 3);
+        assert_eq!(store.pending().unwrap().len(), 2);
     }
 
     /// Transport that succeeds for the first `n` calls, then fails — to drive

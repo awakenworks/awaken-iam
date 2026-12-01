@@ -60,9 +60,17 @@ impl<E: EntropySource + Clone> AuthApi<E> {
                 OAuthClientRegistry::new(),
                 entropy.clone(),
             ),
-            audit: Vec::new(),
+            audit: crate::BoundedLog::new(crate::DEFAULT_IN_MEMORY_EVENT_LIMIT),
             ids: entropy,
         }
+    }
+
+    /// Cap the number of in-memory [`AuthAuditEvent`]s retained by this
+    /// instance.
+    #[must_use]
+    pub fn with_audit_log_limit(mut self, limit: usize) -> Self {
+        self.audit.set_limit(limit);
+        self
     }
 
     /// Replace the `return_to` allowlist policy.

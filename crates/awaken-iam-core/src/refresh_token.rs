@@ -330,6 +330,49 @@ impl RefreshTokenDirectory {
         }
         revoked
     }
+
+    /// Number of refresh token rows currently retained in memory.
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Whether the directory holds no refresh tokens.
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// Evict every refresh-token chain whose tokens have **all** expired at or
+    /// before `now`, returning the number of removed token rows.
+    ///
+    /// A chain with at least one unexpired token is kept intact so reuse of any
+    /// retired predecessor in that chain continues to be detected and revokes
+    /// the whole lineage.
+    pub fn prune_expired(&mut self, now: &Timestamp) -> usize {
+        let expired_chains: Vec<RefreshTokenChainId> = self
+            .chains
+            .iter()
+            .filter_map(|(chain_id, ids)| {
+                let all_expired = ids.iter().all(|id| {
+                    self.by_id
+                        .get(id)
+                        .is_none_or(|token| now.0 >= token.expires_at.0)
+                });
+                all_expired.then(|| chain_id.clone())
+            })
+            .collect();
+        let mut removed = 0;
+        for chain_id in expired_chains {
+            if let Some(ids) = self.chains.remove(&chain_id) {
+                for id in ids {
+                    if let Some(token) = self.by_id.remove(&id) {
+                        self.id_by_hash.remove(&token.token_hash);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
 }
 
 /// Render the one-time cleartext credential from its secret body.
@@ -656,5 +699,68 @@ mod tests {
             }
         );
         assert!(dir.token(&RefreshTokenId("rt_1".into())).is_none());
+    }
+
+    #[test]
+    fn prune_expired_evicts_only_fully_expired_chains_and_preserves_reuse_detection() {
+        let mut minter = RefreshTokenMinter::new(SequentialEntropy::default());
+        let mut dir = RefreshTokenDirectory::new();
+
+        // Chain A: first token expires at 2026-07-01, successor expires at 2026-08-01.
+        let mut req_a = mint_request("rt_a1", "chain_a");
+        req_a.expires_at = Timestamp("2026-07-01T00:00:00Z".into());
+        let a1 = minter.issue(&mut dir, req_a).unwrap();
+        let a2 = minter
+            .rotate(
+                &mut dir,
+                RotateRefreshToken {
+                    presented: a1.secret.clone(),
+                    successor_id: RefreshTokenId("rt_a2".into()),
+                    now: Timestamp("2026-06-25T00:00:00Z".into()),
+                    expires_at: Timestamp("2026-08-01T00:00:00Z".into()),
+                },
+            )
+            .unwrap();
+
+        // Chain B: single token expires at 2026-07-01.
+        let mut req_b = mint_request("rt_b1", "chain_b");
+        req_b.expires_at = Timestamp("2026-07-01T00:00:00Z".into());
+        let b1 = minter.issue(&mut dir, req_b).unwrap();
+        assert_eq!(dir.len(), 3);
+
+        // At 2026-07-15: Chain B is fully expired and evicted; Chain A still has
+        // live `rt_a2` so BOTH `rt_a1` and `rt_a2` stay intact for reuse detection.
+        let removed = dir.prune_expired(&Timestamp("2026-07-15T00:00:00Z".into()));
+        assert_eq!(removed, 1);
+        assert_eq!(dir.len(), 2);
+        assert!(dir.token(&RefreshTokenId("rt_b1".into())).is_none());
+        assert!(dir.token_by_hash(&b1.token.token_hash).is_none());
+
+        // Replaying retired `rt_a1` still detects theft and revokes Chain A.
+        let err = minter
+            .rotate(
+                &mut dir,
+                RotateRefreshToken {
+                    presented: a1.secret,
+                    successor_id: RefreshTokenId("rt_a3".into()),
+                    now: Timestamp("2026-07-16T00:00:00Z".into()),
+                    expires_at: Timestamp("2026-08-16T00:00:00Z".into()),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            IamError::RefreshTokenReuseDetected {
+                chain_id: RefreshTokenChainId("chain_a".into()),
+            }
+        );
+        assert!(dir.token(&a2.token.id).unwrap().is_revoked());
+
+        // Once Chain A's newest token expires too, the entire chain is pruned.
+        assert_eq!(
+            dir.prune_expired(&Timestamp("2026-08-01T00:00:00Z".into())),
+            2
+        );
+        assert!(dir.is_empty());
     }
 }

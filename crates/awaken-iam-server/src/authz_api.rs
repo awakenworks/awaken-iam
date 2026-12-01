@@ -162,6 +162,18 @@ impl AuthzApi {
         self.policy_version
     }
 
+    /// Set the reported policy version after a metadata-only commit whose
+    /// evaluator inputs are unchanged.
+    pub(crate) fn set_policy_version(&mut self, version: u64) {
+        self.policy_version = version;
+    }
+
+    /// Read-only access to the active authorization profiles currently composed
+    /// into the evaluator, avoiding full snapshot clones.
+    pub fn active_profiles(&self) -> &[awaken_iam_contract::AuthorizationProfile] {
+        self.core.policy().active_profiles()
+    }
+
     /// Replace the live evaluator with repository-backed policy at `version`.
     ///
     /// Administrative handlers call this only after their durable mutation and
@@ -187,15 +199,15 @@ impl AuthzApi {
         &self,
         request: &ResourceAuthorizationRequest,
     ) -> AuthorizationOutcome {
-        let mut trusted = request.clone();
-        trusted.context.evaluated_at = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(i64::MAX, |duration| {
-                    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-                }),
-        );
-        self.core.policy().evaluate_resource(&trusted).to_outcome()
+        let evaluated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(i64::MAX, |duration| {
+                i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+            });
+        self.core
+            .policy()
+            .evaluate_resource_at(request, evaluated_at)
+            .to_outcome()
     }
 
     /// Read-only access to the same current native policy. Callers retain their

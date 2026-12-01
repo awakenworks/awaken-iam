@@ -672,6 +672,33 @@ impl SessionDirectory {
         session.revoked_at.get_or_insert(now);
         Ok(())
     }
+
+    /// Number of sessions currently held in memory.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Whether the directory holds no sessions.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Evict every session whose `expires_at` is at or before `now`, returning
+    /// the number of removed sessions.
+    pub fn prune_expired(&mut self, now: &Timestamp) -> usize {
+        let expired: Vec<(SessionId, String)> = self
+            .sessions
+            .values()
+            .filter(|session| now.0 >= session.expires_at.0)
+            .map(|session| (session.id.clone(), session.token_hash.clone()))
+            .collect();
+        let removed = expired.len();
+        for (id, token_hash) in expired {
+            self.sessions.remove(&id);
+            self.sessions_by_token_hash.remove(&token_hash);
+        }
+        removed
+    }
 }
 
 #[cfg(test)]

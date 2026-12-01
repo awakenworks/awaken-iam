@@ -117,12 +117,17 @@ where
             "activation set contains earlier effects",
         ));
     }
-    profiles
-        .activate_scoped_publication_set(
-            &mut guard.authz,
-            &base.snapshot(version),
-            targets,
-            version,
-        )
-        .map_err(|error| profile_error_response(&error))
+    let result = profiles.activate_scoped_publication_set(
+        &mut guard.authz,
+        &base.snapshot(version),
+        targets,
+        version,
+    );
+    let committed_version = guard.authz.policy_version();
+    if result.is_ok() {
+        guard.note_profile_policy_change(committed_version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    result.map_err(|error| profile_error_response(&error))
 }

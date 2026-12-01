@@ -20,22 +20,41 @@ pub(super) fn binding_time_allows(expiry: Option<i64>, evaluated_at: Option<i64>
 impl PolicySet {
     /// Evaluate the same effect lattice with owner-resolved resource facts.
     pub fn evaluate_resource(&self, request: &ResourceAuthorizationRequest) -> AuthorizationTrace {
+        self.evaluate_resource_with_time(request, None)
+    }
+
+    /// Evaluate the same effect lattice with a trusted server timestamp
+    /// override, without cloning `request`.
+    pub fn evaluate_resource_at(
+        &self,
+        request: &ResourceAuthorizationRequest,
+        evaluated_at: i64,
+    ) -> AuthorizationTrace {
+        self.evaluate_resource_with_time(request, Some(evaluated_at))
+    }
+
+    fn evaluate_resource_with_time(
+        &self,
+        request: &ResourceAuthorizationRequest,
+        evaluated_at_override: Option<i64>,
+    ) -> AuthorizationTrace {
         let chain = request.request.principal_chain().collect::<Vec<_>>();
         let trace = self.evaluate_chain_context(
             &chain,
             &request.request.action,
             &request.request.scope,
             Some(&request.context),
+            evaluated_at_override,
         );
-        super::step_up::apply_max_age(trace, request)
+        super::step_up::apply_max_age(trace, request, evaluated_at_override)
     }
 
-    pub(super) fn bundle_owner_allows(&self, role: &RoleId, scope: &ScopeRef) -> bool {
+    pub(super) fn bundle_owner_allows(&self, role: &RoleId, ancestors: &[ScopeRef]) -> bool {
         self.active_profiles
             .iter()
             .flat_map(|profile| &profile.document.permission_bundles)
             .filter(|bundle| bundle.role_id == role.0)
-            .all(|bundle| self.scope_graph.covers(&bundle.owner_scope, scope))
+            .all(|bundle| ancestors.contains(&bundle.owner_scope))
     }
 
     pub(super) fn binding_limit_allows(
@@ -45,13 +64,12 @@ impl PolicySet {
         binding_scope: &ScopeRef,
         target_scope: &ScopeRef,
         context: Option<&AuthorizationContext>,
+        evaluated_at_override: Option<i64>,
     ) -> bool {
+        let evaluated_at = evaluated_at_override.or_else(|| context.and_then(|f| f.evaluated_at));
         self.matching_binding_limits(subject, role, binding_scope)
             .all(|limit| {
-                if !binding_time_allows(
-                    limit.expires_at,
-                    context.and_then(|facts| facts.evaluated_at),
-                ) {
+                if !binding_time_allows(limit.expires_at, evaluated_at) {
                     return false;
                 }
                 limit.resource_ids.as_ref().is_none_or(|allowed| {
@@ -77,7 +95,9 @@ impl PolicySet {
         grant: &Grant,
         principal: &PrincipalRef,
         scope: &ScopeRef,
+        ancestors: &[ScopeRef],
         context: Option<&AuthorizationContext>,
+        evaluated_at_override: Option<i64>,
     ) -> ConstraintMatch {
         let Some(constraint) = self.grant_constraints.get(&grant.id) else {
             return ConstraintMatch::Matches;
@@ -108,7 +128,7 @@ impl PolicySet {
                     GrantSubject::Role(role) => self.group_role_bindings.iter().any(|binding| {
                         &binding.role == role
                             && self.group_contains(&binding.group, principal)
-                            && self.scope_graph.covers(&binding.scope, scope)
+                            && ancestors.contains(&binding.scope)
                             && groups.contains(&binding.group.0)
                             && self.binding_limit_allows(
                                 &GrantSubjectRef::Group {
@@ -118,6 +138,7 @@ impl PolicySet {
                                 &binding.scope,
                                 scope,
                                 context,
+                                evaluated_at_override,
                             )
                     }),
                     GrantSubject::Principal(_) => false,

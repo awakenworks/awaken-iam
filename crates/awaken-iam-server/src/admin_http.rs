@@ -65,7 +65,7 @@ use oauth_clients::{
     deregister_oauth_client, get_oauth_client, list_oauth_clients, register_oauth_client,
     replace_oauth_client_token_exchange, rotate_oauth_client_secret,
 };
-use policy_cache::{ComposedPolicy, PolicyDelta};
+use policy_cache::{ComposedPolicy, PolicyAdvance, PolicyDelta};
 pub use principal_access::principal_access_router;
 pub use resource_provisioning::projection_router;
 use resource_provisioning::provision_resource;
@@ -93,8 +93,9 @@ use awaken_iam_core::{
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
@@ -180,6 +181,12 @@ impl AdminAuthPolicy {
     }
 }
 
+struct CachedSnapshot {
+    fence: crate::Fence,
+    policy_version: u64,
+    body: Bytes,
+}
+
 /// The daemon's shared, mutable `/v1` state: the read engines plus the
 /// policy-administration point over one store, behind a single applier lock.
 pub struct DaemonState<S> {
@@ -193,6 +200,8 @@ pub struct DaemonState<S> {
     observed_store_version: u64,
     observed_store_epoch: u64,
     composed: Option<ComposedPolicy>,
+    snapshot_cache: Option<CachedSnapshot>,
+    native_cache: Option<registered_resource::NativeEvaluatorCache>,
     profile_body_limit: usize,
     scoped_decision: Option<scoped_decisions::DecisionPort<S>>,
     scoped_workspace: Option<scoped_decisions::WorkspacePort<S>>,
@@ -248,6 +257,8 @@ impl<S: PolicyStore + awaken_iam_core::DirectoryRepository + OAuthClientReposito
             observed_store_version: version,
             observed_store_epoch: initial_fence.epoch,
             composed: None,
+            snapshot_cache: None,
+            native_cache: None,
             profile_body_limit: DEFAULT_PROFILE_BODY_LIMIT,
             scoped_decision: None,
             scoped_workspace: None,
@@ -310,6 +321,8 @@ impl<S: PolicyStore> DaemonState<S> {
         let (composed, policy) = ComposedPolicy::compose(base, active_profiles, version);
         self.authz.replace_policy_at_version(policy, version);
         self.composed = Some(composed);
+        self.snapshot_cache = None;
+        self.native_cache = None;
         self.observed_store_version = version;
         Ok(())
     }
@@ -322,6 +335,8 @@ impl<S: PolicyStore> DaemonState<S> {
         version: u64,
         delta: Option<PolicyDelta>,
     ) -> Result<(), AdminError> {
+        self.snapshot_cache = None;
+        self.native_cache = None;
         // A version delta cannot prove that no other raw prerequisite changed
         // alongside this command's epoch, so use the existing full hydration.
         if self.admin.store().fence()?.epoch != self.observed_store_epoch {
@@ -333,14 +348,21 @@ impl<S: PolicyStore> DaemonState<S> {
         let advanced = self
             .composed
             .as_mut()
-            .and_then(|composed| composed.advance(observed, served, version, delta));
+            .map_or(PolicyAdvance::FullRefresh, |composed| {
+                composed.advance(observed, served, version, delta)
+            });
         match advanced {
-            Some(policy) => {
-                self.authz.replace_policy_at_version(policy, version);
+            PolicyAdvance::VersionOnly => {
+                self.authz.set_policy_version(version);
                 self.observed_store_version = version;
                 Ok(())
             }
-            None => self.refresh_authorization(version),
+            PolicyAdvance::Recomposed(policy) => {
+                self.authz.replace_policy_at_version(*policy, version);
+                self.observed_store_version = version;
+                Ok(())
+            }
+            PolicyAdvance::FullRefresh => self.refresh_authorization(version),
         }
     }
 
@@ -350,6 +372,40 @@ impl<S: PolicyStore> DaemonState<S> {
     /// did before incremental refresh existed.
     fn forget_composed_policy(&mut self) {
         self.composed = None;
+        self.snapshot_cache = None;
+        self.native_cache = None;
+    }
+
+    /// Synchronize derived caches after a profile activation, rollback, or
+    /// retirement replaced `self.authz` directly.
+    pub(super) fn note_profile_policy_change(&mut self, committed_version: u64) {
+        self.composed = None;
+        self.snapshot_cache = None;
+        self.native_cache = None;
+        if let Ok(latest) = self.admin.store().fence()
+            && latest.version == committed_version
+            && latest.epoch == self.observed_store_epoch
+        {
+            self.observed_store_version = committed_version;
+        }
+    }
+
+    fn cached_snapshot_body(&mut self) -> Result<Bytes, serde_json::Error> {
+        let fence = self.observed_fence();
+        let policy_version = self.authz.policy_version();
+        if let Some(cached) = &self.snapshot_cache
+            && cached.fence == fence
+            && cached.policy_version == policy_version
+        {
+            return Ok(cached.body.clone());
+        }
+        let body = Bytes::from(serde_json::to_vec(&self.authz.snapshot())?);
+        self.snapshot_cache = Some(CachedSnapshot {
+            fence,
+            policy_version,
+            body: body.clone(),
+        });
+        Ok(body)
     }
 
     /// One HTTP projection of the existing shared-fence refresh decision.
@@ -362,7 +418,7 @@ impl<S: PolicyStore> DaemonState<S> {
         self.with_fresh_state(|state| render(&state.authz))
     }
 
-    fn with_fresh_state(&mut self, render: impl FnOnce(&Self) -> Response) -> Response {
+    fn with_fresh_state(&mut self, render: impl FnOnce(&mut Self) -> Response) -> Response {
         match self.ensure_fresh() {
             Ok(()) => render(self),
             Err(_) => error_response(
@@ -737,13 +793,19 @@ async fn activate_profile(
         Ok(base) => base,
         Err(error) => return admin_error_response(&error),
     };
-    profile_result(profiles.activate(
+    let result = profiles.activate(
         &mut guard.authz,
         &base,
         &NamespaceId(namespace),
         revision,
         request,
-    ))
+    );
+    if let Ok(activated) = &result {
+        guard.note_profile_policy_change(activated.policy_version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    profile_result(result)
 }
 
 async fn rollback_profile(
@@ -773,13 +835,19 @@ async fn rollback_profile(
         Ok(base) => base,
         Err(error) => return admin_error_response(&error),
     };
-    profile_result(profiles.rollback(
+    let result = profiles.rollback(
         &mut guard.authz,
         &base,
         &NamespaceId(namespace),
         revision,
         expected,
-    ))
+    );
+    if let Ok(activated) = &result {
+        guard.note_profile_policy_change(activated.policy_version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    profile_result(result)
 }
 
 async fn retire_profile(
@@ -802,12 +870,18 @@ async fn retire_profile(
         Ok(base) => base,
         Err(error) => return admin_error_response(&error),
     };
-    profile_result(profiles.retire(
+    let result = profiles.retire(
         &mut guard.authz,
         &base,
         &NamespaceId(namespace),
         request.expected_active_revision,
-    ))
+    );
+    if let Ok(retired) = &result {
+        guard.note_profile_policy_change(retired.policy_version);
+    } else {
+        guard.forget_composed_policy();
+    }
+    profile_result(result)
 }
 
 // -- authorization half of /v1 (shared state, read-only per request) ----------
@@ -887,12 +961,21 @@ async fn snapshot(
     Query(query): Query<SnapshotQuery>,
 ) -> Response {
     let mut guard = lock(&state);
-    guard.with_fresh_authorization(|authz| match query.since {
-        Some(since) => match authz.snapshot_since(since) {
-            Some(snapshot) => Json(snapshot).into_response(),
-            None => StatusCode::NOT_MODIFIED.into_response(),
-        },
-        None => Json::<PolicySnapshot>(authz.snapshot()).into_response(),
+    guard.with_fresh_state(|state| {
+        if query
+            .since
+            .is_some_and(|since| state.authz.policy_version() <= since)
+        {
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+        match state.cached_snapshot_body() {
+            Ok(body) => ([(CONTENT_TYPE, "application/json")], body).into_response(),
+            Err(_) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "snapshot_encode_failed",
+                "Failed to serialize policy snapshot",
+            ),
+        }
     })
 }
 

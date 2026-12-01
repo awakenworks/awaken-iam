@@ -982,3 +982,133 @@ fn role_binding_deltas_are_exact_and_idempotent() {
     assert!(!policy.unbind_role(&binding));
     assert!(policy.snapshot(1).role_bindings.is_empty());
 }
+
+#[test]
+fn deep_and_cyclic_scope_chains_and_large_rosters_stay_exact() {
+    let mut policy = PolicySet::new();
+    let root = ScopeRef::Org {
+        org_id: OrgId("org_deep".into()),
+    };
+    let mut parent = root.clone();
+    for depth in 0..12 {
+        let child = ScopeRef::Resource {
+            resource_type: ResourceType("folder".into()),
+            resource_id: ResourceId(format!("node-{depth}")),
+        };
+        policy.scope_graph_mut().assign_resource_parent(
+            ResourceType("folder".into()),
+            ResourceId(format!("node-{depth}")),
+            parent,
+        );
+        parent = child;
+    }
+    let leaf = parent.clone();
+    let mut members = Vec::new();
+    for i in 0..20 {
+        members.push(account(&format!("u{i}")));
+        if i % 3 == 0 {
+            members.push(account(&format!("u{i}")));
+        }
+    }
+    policy.set_group_roster(GroupId("large".into()), members);
+    policy.add_grant(Grant {
+        id: GrantId("g-deep".into()),
+        subject: GrantSubject::Group(GroupId("large".into())),
+        action_pattern: ActionPattern("folder.read".into()),
+        scope: root,
+        effect: Effect::Allow,
+    });
+    assert_eq!(
+        policy
+            .evaluate(&request(account("u15"), "folder.read", leaf.clone()))
+            .decision,
+        AuthorizationDecision::Allow
+    );
+    assert_eq!(policy.snapshot(1).group_rosters[0].members.len(), 20);
+
+    // Introduce a cycle beyond depth 8 and confirm termination without panic.
+    let cyc_a = ScopeRef::Resource {
+        resource_type: ResourceType("loop".into()),
+        resource_id: ResourceId("a".into()),
+    };
+    let cyc_b = ScopeRef::Resource {
+        resource_type: ResourceType("loop".into()),
+        resource_id: ResourceId("b".into()),
+    };
+    policy.scope_graph_mut().assign_resource_parent(
+        ResourceType("loop".into()),
+        ResourceId("a".into()),
+        cyc_b.clone(),
+    );
+    policy.scope_graph_mut().assign_resource_parent(
+        ResourceType("loop".into()),
+        ResourceId("b".into()),
+        cyc_a.clone(),
+    );
+    assert!(!policy.scope_graph().covers(&ScopeRef::Global, &cyc_a));
+
+    // Retiring the leaf short-circuits evaluation to DefaultDeny.
+    policy
+        .scope_graph_mut()
+        .retire_resource(ResourceType("folder".into()), ResourceId("node-11".into()));
+    let retired = policy.evaluate(&request(account("u15"), "folder.read", leaf));
+    assert_eq!(retired.decision, AuthorizationDecision::Deny);
+    assert_eq!(retired.reason, DecisionReason::DefaultDeny);
+}
+
+#[test]
+fn evaluate_resource_at_overrides_client_timestamp_without_mutating_request() {
+    let profile = awaken_iam_contract::AuthorizationProfile {
+        namespace: awaken_iam_contract::NamespaceId("acct".into()),
+        revision: 1,
+        lifecycle: awaken_iam_contract::ProfileLifecycle::Active,
+        checksum: "sha256:test".into(),
+        created_at: awaken_iam_contract::Timestamp("2026-01-01T00:00:00Z".into()),
+        document: awaken_iam_contract::AuthorizationProfileDocument {
+            action_scope_rules: vec![awaken_iam_contract::ActionScopeRule {
+                action_pattern: "acct::read".into(),
+                allowed_scope_kinds: vec![awaken_iam_contract::ScopeKind::Global],
+            }],
+            grants: vec![awaken_iam_contract::GrantSnapshot {
+                id: "g-role".into(),
+                subject: awaken_iam_contract::GrantSubjectRef::Role {
+                    role_id: "temp".into(),
+                },
+                action_pattern: "acct::read".into(),
+                scope: ScopeRef::Global,
+                effect: awaken_iam_contract::GrantEffect::Allow,
+            }],
+            role_bindings: vec![awaken_iam_contract::RoleBindingSnapshot {
+                principal: account("ada"),
+                role_id: "temp".into(),
+                scope: ScopeRef::Global,
+            }],
+            binding_limits: vec![awaken_iam_contract::RoleBindingLimit {
+                subject: awaken_iam_contract::GrantSubjectRef::Principal {
+                    principal: account("ada"),
+                },
+                role_id: "temp".into(),
+                scope: ScopeRef::Global,
+                expires_at: Some(2_000),
+                resource_ids: None,
+            }],
+            ..Default::default()
+        },
+    };
+    let policy = PolicySet::from_profile(&profile);
+    let req = awaken_iam_contract::ResourceAuthorizationRequest {
+        request: request(account("ada"), "acct::read", ScopeRef::Global),
+        context: awaken_iam_contract::AuthorizationContext {
+            evaluated_at: Some(100), // client claims early time
+            ..Default::default()
+        },
+    };
+    assert_eq!(
+        policy.evaluate_resource_at(&req, 1_500).decision,
+        AuthorizationDecision::Allow
+    );
+    assert_eq!(
+        policy.evaluate_resource_at(&req, 2_500).decision,
+        AuthorizationDecision::Deny
+    );
+}

@@ -78,9 +78,8 @@ impl AuthorizationProfileAdmin {
         }
         let revision = self
             .repository
-            .list_profiles(&request.namespace)?
-            .last()
-            .map_or(1, |profile| profile.revision + 1);
+            .max_profile_revision(&request.namespace)?
+            .map_or(1, |revision| revision + 1);
         let profile = AuthorizationProfile {
             namespace: request.namespace,
             revision,
@@ -153,7 +152,7 @@ impl AuthorizationProfileAdmin {
         previous: Option<u64>,
         policy_version: u64,
     ) -> AuthorizationProfileActivated {
-        let mut profiles = authz.snapshot().active_profiles;
+        let mut profiles = authz.active_profiles().to_vec();
         profiles.retain(|active| active.namespace != profile.namespace);
         profiles.push(profile.clone());
         authz.replace_policy_at_version(
@@ -199,7 +198,7 @@ impl AuthorizationProfileAdmin {
         let (retired, policy_version) = self
             .repository
             .retire_active_profile(namespace, expected_active_revision)?;
-        let mut profiles = authz.snapshot().active_profiles;
+        let mut profiles = authz.active_profiles().to_vec();
         profiles.retain(|profile| profile.namespace != *namespace);
         authz.replace_policy_at_version(
             PolicySet::from_snapshot_and_profiles(base, &profiles),
@@ -233,12 +232,7 @@ impl AuthorizationProfileAdmin {
         &self,
         namespace: &NamespaceId,
     ) -> Result<AuthorizationProfilePublicationState, ProfileAdminError> {
-        let has_published_revision = self.list(namespace)?.iter().any(|profile| {
-            matches!(
-                profile.lifecycle,
-                ProfileLifecycle::Active | ProfileLifecycle::Retired
-            )
-        });
+        let has_published_revision = self.repository.has_published_revision(namespace)?;
         Ok(AuthorizationProfilePublicationState {
             namespace: namespace.clone(),
             has_published_revision,
@@ -262,7 +256,7 @@ impl AuthorizationProfileAdmin {
         let Some(profile) = self.repository.active_profile(namespace)? else {
             return Ok(None);
         };
-        let mut profiles = authz.snapshot().active_profiles;
+        let mut profiles = authz.active_profiles().to_vec();
         profiles.retain(|active| active.namespace != profile.namespace);
         profiles.push(profile.clone());
         let policy_version = base.version;

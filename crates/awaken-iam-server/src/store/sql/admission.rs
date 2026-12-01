@@ -144,11 +144,12 @@ impl<B: SqlConn> SqlStore<B> {
                 resource_id: edge.resource_id.clone(),
             },
         ];
-        let edges = self.read_edges_with(|sql, params| transaction.query(sql, params))?;
-        if let Some(previous) = edges.iter().find(|old| {
-            old.resource_type == edge.resource_type && old.resource_id == edge.resource_id
-        }) {
-            scopes.push(previous.parent.clone());
+        if let Some(previous) =
+            self.read_edge_with(&edge.resource_type.0, &edge.resource_id.0, |sql, params| {
+                transaction.query(sql, params)
+            })?
+        {
+            scopes.push(previous.parent);
         }
         self.ensure_scope_admission(transaction, &scopes, &[])
     }
@@ -218,14 +219,18 @@ impl<B: SqlConn> SqlStore<B> {
         let mut groups = Vec::new();
         let mut grants = Vec::new();
         for edge in &provision.scope_edges {
-            self.edge_admission(
-                transaction,
-                &ResourceEdge {
-                    resource_type: edge.resource_type.clone(),
-                    resource_id: edge.resource_id.clone(),
-                    parent: edge.parent.clone(),
-                },
-            )?;
+            scopes.push(edge.parent.clone());
+            scopes.push(ScopeRef::Resource {
+                resource_type: edge.resource_type.clone(),
+                resource_id: edge.resource_id.clone(),
+            });
+            if let Some(previous) =
+                self.read_edge_with(&edge.resource_type.0, &edge.resource_id.0, |sql, params| {
+                    transaction.query(sql, params)
+                })?
+            {
+                scopes.push(previous.parent);
+            }
         }
         for grant in &provision.grants {
             grants.push(grant.id.clone());
@@ -234,17 +239,17 @@ impl<B: SqlConn> SqlStore<B> {
                 groups.push(group_id.clone());
             }
         }
-        let edges = self.read_edges_with(|sql, params| transaction.query(sql, params))?;
         for retired in &provision.retirements {
             scopes.push(ScopeRef::Resource {
                 resource_type: retired.resource_type.clone(),
                 resource_id: retired.resource_id.clone(),
             });
-            if let Some(previous) = edges.iter().find(|edge| {
-                edge.resource_type == retired.resource_type
-                    && edge.resource_id == retired.resource_id
-            }) {
-                scopes.push(previous.parent.clone());
+            if let Some(previous) = self.read_edge_with(
+                &retired.resource_type.0,
+                &retired.resource_id.0,
+                |sql, params| transaction.query(sql, params),
+            )? {
+                scopes.push(previous.parent);
             }
             grants.extend(retired.grant_ids.iter().cloned());
         }

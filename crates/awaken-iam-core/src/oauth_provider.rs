@@ -440,6 +440,7 @@ impl AuthCodeRepository for InMemoryAuthCodeRepository {
 
     fn consume_if_live(&self, code_hash: &str, now: &Timestamp) -> RepositoryResult<bool> {
         let mut codes = self.codes.write().expect("oauth code lock poisoned");
+        codes.retain(|_, existing| existing.expires_at.0 > now.0);
         let Some(code) = codes.get_mut(code_hash) else {
             return Ok(false);
         };

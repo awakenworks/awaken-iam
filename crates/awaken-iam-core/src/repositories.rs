@@ -494,6 +494,42 @@ pub trait AuthorizationProfileRepository: Send + Sync {
     /// List every revision in ascending revision order.
     fn list_profiles(&self, namespace: &NamespaceId)
     -> RepositoryResult<Vec<AuthorizationProfile>>;
+    /// Whether `namespace` has ever reached an `Active` or `Retired` revision,
+    /// without loading or deserializing profile documents.
+    fn has_published_revision(&self, namespace: &NamespaceId) -> RepositoryResult<bool> {
+        Ok(self.list_profiles(namespace)?.iter().any(|profile| {
+            matches!(
+                profile.lifecycle,
+                ProfileLifecycle::Active | ProfileLifecycle::Retired
+            )
+        }))
+    }
+    /// Highest stored revision number for `namespace`, if any, without loading
+    /// profile documents.
+    fn max_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        Ok(self
+            .list_profiles(namespace)?
+            .last()
+            .map(|profile| profile.revision))
+    }
+    /// Active revision number for `namespace`, if any, without loading the
+    /// active profile document.
+    fn active_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        Ok(self
+            .active_profile(namespace)?
+            .map(|profile| profile.revision))
+    }
+    /// Lifecycle (projected against the active head) and checksum for one
+    /// revision without loading its document.
+    fn profile_metadata(
+        &self,
+        namespace: &NamespaceId,
+        revision: u64,
+    ) -> RepositoryResult<Option<(ProfileLifecycle, String)>> {
+        Ok(self
+            .get_profile(namespace, revision)?
+            .map(|profile| (profile.lifecycle, profile.checksum)))
+    }
     /// Advance a draft to validated after deterministic validation succeeds.
     fn set_profile_lifecycle(
         &self,

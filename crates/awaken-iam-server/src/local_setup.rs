@@ -95,6 +95,25 @@ impl<E: EntropySource> LocalSetupGateway<E> {
         }
     }
 
+    /// Number of setup challenges currently retained in memory.
+    pub fn len(&self) -> usize {
+        self.challenges.len()
+    }
+
+    /// Whether no setup challenges are currently retained.
+    pub fn is_empty(&self) -> bool {
+        self.challenges.is_empty()
+    }
+
+    /// Evict challenges whose `expires_at` is at or before `now`, returning the
+    /// number of removed entries.
+    pub fn prune_expired(&mut self, now: &Timestamp) -> usize {
+        let before = self.challenges.len();
+        self.challenges
+            .retain(|_, challenge| challenge.expires_at.0 > now.0);
+        before - self.challenges.len()
+    }
+
     /// Issue a short-lived challenge. Only its SHA-256 digest remains in memory.
     pub fn begin(&mut self, request: BeginLocalSetup) -> Result<IssuedLocalSetup, LocalSetupError> {
         if request.expires_at.0 <= request.created_at.0 {
@@ -373,5 +392,23 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn prune_expired_evicts_expired_challenges_and_keeps_live_ones() {
+        let mut gateway = LocalSetupGateway::new(SequentialEntropy::default());
+        gateway.begin(begin()).unwrap();
+        let mut later = begin();
+        later.id = LocalSetupId("setup-2".into());
+        later.expires_at = Timestamp("2026-07-28T00:20:00Z".into());
+        gateway.begin(later).unwrap();
+        assert_eq!(gateway.len(), 2);
+
+        assert_eq!(
+            gateway.prune_expired(&Timestamp("2026-07-28T00:10:00Z".into())),
+            1
+        );
+        assert_eq!(gateway.len(), 1);
+        assert!(!gateway.is_empty());
     }
 }

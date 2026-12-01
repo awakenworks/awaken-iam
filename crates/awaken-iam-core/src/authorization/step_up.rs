@@ -13,6 +13,7 @@ use super::{AuthorizationTrace, DecisionReason};
 pub(super) fn apply_max_age(
     trace: AuthorizationTrace,
     request: &ResourceAuthorizationRequest,
+    evaluated_at_override: Option<i64>,
 ) -> AuthorizationTrace {
     let context = &request.context;
     let Some(max_age) = context.max_age else {
@@ -30,7 +31,10 @@ pub(super) fn apply_max_age(
     if !request.request.on_behalf_of.is_empty() {
         return withheld(DecisionReason::DirectAccountRequired);
     }
-    let Some(now) = context.evaluated_at.map(|millis| millis.div_euclid(1_000)) else {
+    let Some(now) = evaluated_at_override
+        .or(context.evaluated_at)
+        .map(|millis| millis.div_euclid(1_000))
+    else {
         return withheld(DecisionReason::RequiredFactsUnavailable);
     };
     let fresh = context.authentication.as_ref().is_some_and(|evidence| {

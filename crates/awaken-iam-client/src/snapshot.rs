@@ -189,16 +189,13 @@ impl<T: AuthzTransport> SnapshotCache<T> {
         &self,
         request: &awaken_iam_contract::ResourceAuthorizationRequest,
     ) -> Option<AuthorizationTrace> {
-        let mut request = request.clone();
-        request.context.evaluated_at = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-                .unwrap_or(i64::MAX),
-        );
+        let evaluated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+            .unwrap_or(i64::MAX);
         self.policy()
-            .map(|policy| policy.evaluate_resource(&request))
+            .map(|policy| policy.evaluate_resource_at(request, evaluated_at))
     }
 
     /// Resource-aware counterpart of `authorize_outcome`; unsynced caches deny.

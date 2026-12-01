@@ -410,7 +410,7 @@ fn parse_timestamp(value: &Timestamp) -> AdminResult<OffsetDateTime> {
 pub struct PolicyAdminApi<S> {
     store: S,
     version: u64,
-    events: Vec<DomainEvent>,
+    events: crate::BoundedLog<DomainEvent>,
 }
 
 impl<S> PolicyAdminApi<S>
@@ -424,8 +424,16 @@ where
         Self {
             store,
             version,
-            events: Vec::new(),
+            events: crate::BoundedLog::new(crate::DEFAULT_IN_MEMORY_EVENT_LIMIT),
         }
+    }
+
+    /// Cap the number of in-memory [`DomainEvent`]s retained by this instance.
+    /// Durable audit records continue to be written to `store`.
+    #[must_use]
+    pub fn with_event_retention_limit(mut self, limit: usize) -> Self {
+        self.events.set_limit(limit);
+        self
     }
 
     /// The snapshot version this node last observed. It advances on every
@@ -446,7 +454,7 @@ where
 
     /// The domain events emitted so far, in application order.
     pub fn events(&self) -> &[DomainEvent] {
-        &self.events
+        self.events.as_slice()
     }
 
     /// Read-only access to the underlying store.

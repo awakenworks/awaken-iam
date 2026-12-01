@@ -8,14 +8,21 @@ use awaken_iam_contract::{
 use awaken_iam_core::{AuthorizationProfileRepository, PolicySet, ResourceModelRepository};
 use std::collections::HashSet;
 
+pub(super) struct NativeEvaluatorCache {
+    pub(super) fence: crate::Fence,
+    pub(super) evaluator: crate::AuthzApi,
+    pub(super) active_profiles:
+        HashMap<NamespaceId, Arc<awaken_iam_contract::AuthorizationProfile>>,
+}
+
 pub(super) async fn authorize<
     S: PolicyStore + ResourceProjectionStore + AuthorizationProfileRepository,
 >(
     State(state): State<SharedDaemonState<S>>,
     Json(request): Json<RegisteredResourceAuthorizationRequest>,
 ) -> Response {
-    let guard = lock(&state);
-    match evaluate(&guard, &request) {
+    let mut guard = lock(&state);
+    match evaluate(&mut guard, &request) {
         Ok(evaluation) => Json(evaluation).into_response(),
         Err(_) => scoped_decisions::unavailable(),
     }
@@ -34,7 +41,7 @@ fn denied() -> AuthorizationOutcome {
 pub(super) fn evaluate<
     S: PolicyStore + ResourceProjectionStore + AuthorizationProfileRepository,
 >(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     request: &RegisteredResourceAuthorizationRequest,
 ) -> Result<RegisteredResourceAuthorizationEvaluation, scoped_decisions::Unavailable> {
     let before = state
@@ -68,7 +75,7 @@ pub(super) fn evaluate<
 }
 
 fn qualify<S: PolicyStore + ResourceProjectionStore + AuthorizationProfileRepository>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     expected: &RegisteredResourceAuthorizationRequest,
 ) -> Result<Option<ResourceRegistrationQualification>, scoped_decisions::Unavailable> {
     let request = &expected.authorization.request;
@@ -102,14 +109,16 @@ fn qualify<S: PolicyStore + ResourceProjectionStore + AuthorizationProfileReposi
     {
         return Ok(None);
     }
-    let store = state.admin.store();
     // The strict protocol never trusts a separately supplied profile repository
     // or hydrated legacy cache to establish same-store registration authority.
-    let Some(profile) = AuthorizationProfileRepository::active_profile(store, &expected.namespace)
-        .map_err(|_| scoped_decisions::Unavailable)?
+    let Some(profile) = native_current_state(state)?
+        .active_profiles
+        .get(&expected.namespace)
+        .cloned()
     else {
         return Ok(None);
     };
+    let store = state.admin.store();
     // The existing scoped-publication contract admits only Workspace/Project
     // actions and forbids resource topology. It cannot mint Resource authority.
     if AuthorizationProfileRepository::profile_publication_workspace(store, &expected.namespace)
@@ -205,7 +214,7 @@ fn qualify<S: PolicyStore + ResourceProjectionStore + AuthorizationProfileReposi
     Ok(Some(ResourceRegistrationQualification {
         namespace: expected.namespace.clone(),
         profile_revision: profile.revision,
-        profile_checksum: profile.checksum,
+        profile_checksum: profile.checksum.clone(),
         action: request.action.clone(),
         product_id: expected.product_id.clone(),
         workspace_id: expected.workspace_id.clone(),
@@ -217,34 +226,68 @@ fn qualify<S: PolicyStore + ResourceProjectionStore + AuthorizationProfileReposi
 }
 
 fn current_outcome<S: PolicyStore + AuthorizationProfileRepository>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     request: &RegisteredResourceAuthorizationRequest,
 ) -> Result<AuthorizationOutcome, scoped_decisions::Unavailable> {
-    Ok(native_current_evaluator(state)?.authorize_resource(&request.authorization))
+    Ok(native_current_state(state)?
+        .evaluator
+        .authorize_resource(&request.authorization))
 }
 
 /// One native policy/profile source for compound protocols; a separately
 /// supplied legacy profile repository cannot qualify this evaluator.
-pub(super) fn native_current_evaluator<S: PolicyStore + AuthorizationProfileRepository>(
-    state: &DaemonState<S>,
-) -> Result<crate::AuthzApi, scoped_decisions::Unavailable> {
-    let version = state
-        .admin
-        .store()
-        .fence()
-        .map_err(|_| scoped_decisions::Unavailable)?
-        .version;
-    let base = state
-        .admin
-        .policy()
-        .map_err(|_| scoped_decisions::Unavailable)?
-        .snapshot(version);
-    let profiles = AuthorizationProfileRepository::active_profiles(state.admin.store())
-        .map_err(|_| scoped_decisions::Unavailable)?;
-    let mut evaluator = crate::AuthzApi::new();
-    evaluator.replace_policy_at_version(
-        PolicySet::from_snapshot_and_profiles(&base, &profiles),
-        version,
-    );
-    Ok(evaluator)
+/// Cached strictly per exact same-store [`crate::Fence`].
+pub(super) fn native_current_state<S: PolicyStore + AuthorizationProfileRepository>(
+    state: &mut DaemonState<S>,
+) -> Result<&NativeEvaluatorCache, scoped_decisions::Unavailable> {
+    for _ in 0..3 {
+        let before = state
+            .admin
+            .store()
+            .fence()
+            .map_err(|_| scoped_decisions::Unavailable)?;
+        if state
+            .native_cache
+            .as_ref()
+            .is_some_and(|cached| cached.fence == before)
+        {
+            return Ok(state
+                .native_cache
+                .as_ref()
+                .expect("native evaluator cache matched fence"));
+        }
+        let base = state
+            .admin
+            .policy()
+            .map_err(|_| scoped_decisions::Unavailable)?
+            .snapshot(before.version);
+        let profiles = AuthorizationProfileRepository::active_profiles(state.admin.store())
+            .map_err(|_| scoped_decisions::Unavailable)?;
+        let mut evaluator = crate::AuthzApi::new();
+        evaluator.replace_policy_at_version(
+            PolicySet::from_snapshot_and_profiles(&base, &profiles),
+            before.version,
+        );
+        let active_profiles = profiles
+            .into_iter()
+            .map(|profile| (profile.namespace.clone(), Arc::new(profile)))
+            .collect();
+        let after = state
+            .admin
+            .store()
+            .fence()
+            .map_err(|_| scoped_decisions::Unavailable)?;
+        if after == before {
+            state.native_cache = Some(NativeEvaluatorCache {
+                fence: before,
+                evaluator,
+                active_profiles,
+            });
+            return Ok(state
+                .native_cache
+                .as_ref()
+                .expect("native evaluator cache populated above"));
+        }
+    }
+    Err(scoped_decisions::Unavailable)
 }

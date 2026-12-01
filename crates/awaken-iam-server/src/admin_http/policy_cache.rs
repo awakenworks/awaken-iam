@@ -72,6 +72,16 @@ pub(super) struct ComposedPolicy {
     version: u64,
 }
 
+/// Outcome of advancing [`ComposedPolicy`] by one local admin commit.
+pub(super) enum PolicyAdvance {
+    /// Evaluator inputs were unchanged; only the policy version advanced.
+    VersionOnly,
+    /// Evaluator inputs changed; install this recomposed [`PolicySet`].
+    Recomposed(Box<PolicySet>),
+    /// Rules R1-R4 require a full repository refresh.
+    FullRefresh,
+}
+
 impl ComposedPolicy {
     /// Compose the evaluator for `version` and remember its inputs.
     pub(super) fn compose(
@@ -91,26 +101,33 @@ impl ComposedPolicy {
     }
 
     /// Apply `delta` committed at `version` and return the recomposed
-    /// evaluator, or `None` when the rules above require a full refresh.
+    /// evaluator, or [`PolicyAdvance::FullRefresh`] when the rules above
+    /// require a full refresh.
     pub(super) fn advance(
         &mut self,
         observed: u64,
         served: u64,
         version: u64,
         delta: Option<PolicyDelta>,
-    ) -> Option<PolicySet> {
-        let delta = delta?;
+    ) -> PolicyAdvance {
+        let Some(delta) = delta else {
+            return PolicyAdvance::FullRefresh;
+        };
         if self.version != observed
             || served != observed
             || observed.checked_add(1) != Some(version)
         {
-            return None;
+            return PolicyAdvance::FullRefresh;
+        }
+        if matches!(delta, PolicyDelta::Unchanged) {
+            self.version = version;
+            return PolicyAdvance::VersionOnly;
         }
         delta.apply(&mut self.base);
         self.version = version;
-        Some(PolicySet::from_snapshot_and_profiles(
+        PolicyAdvance::Recomposed(Box::new(PolicySet::from_snapshot_and_profiles(
             &self.base.snapshot(version),
             &self.profiles,
-        ))
+        )))
     }
 }

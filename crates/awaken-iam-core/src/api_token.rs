@@ -420,6 +420,34 @@ impl ApiTokenDirectory {
             .and_then(|prefix| self.by_prefix.get(prefix))
     }
 
+    /// Number of API tokens currently held in memory.
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Whether the directory holds no API tokens.
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// Evict tokens whose `expires_at` is at or before `now`, returning the
+    /// number of removed entries. Non-expiring tokens are retained.
+    pub fn prune_expired(&mut self, now: &Timestamp) -> usize {
+        let expired: Vec<(ApiTokenId, ApiTokenPrefix)> = self
+            .by_prefix
+            .values()
+            .filter(|token| token.expires_at.as_ref().is_some_and(|exp| now.0 >= exp.0))
+            .map(|token| (token.id.clone(), token.prefix.clone()))
+            .collect();
+        let removed = expired.len();
+        for (id, prefix) in expired {
+            self.by_prefix.remove(&prefix);
+            self.by_id.remove(&id);
+            self.owners.remove(&id);
+        }
+        removed
+    }
+
     /// Resolve a token by its public prefix without checking liveness.
     pub fn token_by_prefix(&self, prefix: &ApiTokenPrefix) -> Option<&ApiToken> {
         self.by_prefix.get(prefix)

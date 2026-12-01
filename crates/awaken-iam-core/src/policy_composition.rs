@@ -2,7 +2,7 @@
 
 use awaken_iam_contract::{AuthorizationProfile, PolicySnapshot};
 
-use crate::{PolicySet, ResourceModel};
+use crate::PolicySet;
 
 impl PolicySet {
     /// Build a complete policy from one immutable profile revision.
@@ -23,37 +23,8 @@ impl PolicySet {
         base: &PolicySnapshot,
         profiles: &[AuthorizationProfile],
     ) -> Self {
-        let mut snapshot = base.clone();
-        snapshot.active_profiles = profiles.to_vec();
-        snapshot.version = snapshot.version.max(
-            profiles
-                .iter()
-                .map(|profile| profile.revision)
-                .max()
-                .unwrap_or(0),
-        );
-        for profile in profiles {
-            let document = &profile.document;
-            snapshot.grants.extend(document.grants.clone());
-            snapshot
-                .role_bindings
-                .extend(document.role_bindings.clone());
-            snapshot
-                .group_rosters
-                .extend(document.group_rosters.clone());
-            snapshot
-                .group_role_bindings
-                .extend(document.group_role_bindings.clone());
-            snapshot
-                .scope_graph
-                .resource_parents
-                .extend(document.resource_model.edges.clone());
-        }
-        let mut policy = Self::from_snapshot(&snapshot);
-        for profile in profiles {
-            let model = ResourceModel::from_registration(&profile.document.resource_model);
-            policy.register_resource_model(&model);
-        }
+        let mut policy = Self::from_snapshot_base(base);
+        policy.apply_profiles(profiles);
         policy
     }
 }

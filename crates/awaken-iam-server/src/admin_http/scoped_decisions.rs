@@ -12,7 +12,7 @@ pub(super) mod resource_reads;
 
 pub(super) struct Unavailable;
 pub(super) type DecisionPort<S> = fn(
-    &DaemonState<S>,
+    &mut DaemonState<S>,
     &WorkspaceId,
     &NamespaceId,
     &ResourceAuthorizationRequest,
@@ -49,12 +49,18 @@ pub(super) fn unavailable() -> Response {
         "Current scoped policy is unavailable",
     )
 }
-fn denied(request: &ResourceAuthorizationRequest) -> AuthorizationOutcome {
-    PolicySet::new().evaluate_resource(request).to_outcome()
+pub(super) fn denied(_request: &ResourceAuthorizationRequest) -> AuthorizationOutcome {
+    AuthorizationOutcome {
+        decision: awaken_iam_contract::AuthorizationDecision::Deny,
+        reason: "default_deny".into(),
+        matched_grants: Vec::new(),
+        matched_roles: Vec::new(),
+        obligation: None,
+    }
 }
 
 pub(super) fn response<S: PolicyStore>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     request: &ResourceAuthorizationRequest,
     expected: Option<(&WorkspaceId, &NamespaceId)>,
 ) -> Response {
@@ -82,7 +88,7 @@ pub(super) fn response<S: PolicyStore>(
 }
 
 pub(super) fn decide<S: PolicyStore>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     request: &ResourceAuthorizationRequest,
     expected: Option<(&WorkspaceId, &NamespaceId)>,
 ) -> Result<AuthorizationOutcome, Unavailable> {
@@ -147,7 +153,7 @@ fn explicitly_named(document: &AuthorizationProfileDocument, principal: &Princip
 pub(super) fn policy_for_request<
     S: PolicyStore + AccountRepository + AuthorizationProfileRepository,
 >(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     workspace: &WorkspaceId,
     namespace: &NamespaceId,
     request: &ResourceAuthorizationRequest,
@@ -156,9 +162,10 @@ pub(super) fn policy_for_request<
     {
         return Ok(None);
     }
-    let Some(profile) =
-        AuthorizationProfileRepository::active_profile(state.admin.store(), namespace)
-            .map_err(|_| Unavailable)?
+    let Some(profile) = super::registered_resource::native_current_state(state)?
+        .active_profiles
+        .get(namespace)
+        .cloned()
     else {
         return Ok(None);
     };
@@ -269,15 +276,32 @@ pub(super) fn policy_for_request<
     // Immutable document identity is retained. Base Allows and Workspace roles
     // cannot supply the profile's permission. Existing native Deny/approval
     // ceilings still constrain a scoped Allow.
-    let mut policy = PolicySet::from_snapshot_and_profiles(&base, &[profile]);
+    let mut policy = PolicySet::from_snapshot_and_profiles(&base, std::slice::from_ref(&*profile));
     for binding in unavailable_service_bindings {
         policy.unbind_role(&binding);
     }
     Ok(Some(policy))
 }
 
+pub(super) fn apply_inherited_ceiling(
+    scoped: AuthorizationOutcome,
+    inherited: AuthorizationOutcome,
+) -> AuthorizationOutcome {
+    use awaken_iam_contract::AuthorizationDecision::{
+        Allow, Deny, ReauthenticationRequired, RequireApproval,
+    };
+    // Inherited native ceilings constrain a scoped permission, including a
+    // `max_age` withheld at an adjacent server clock reading (ADR-0029).
+    match (scoped.decision, inherited.decision) {
+        (_, Deny)
+        | (Allow, RequireApproval)
+        | (Allow | RequireApproval, ReauthenticationRequired) => inherited,
+        _ => scoped,
+    }
+}
+
 pub(super) fn evaluate<S: PolicyStore + AccountRepository + AuthorizationProfileRepository>(
-    state: &DaemonState<S>,
+    state: &mut DaemonState<S>,
     workspace: &WorkspaceId,
     namespace: &NamespaceId,
     request: &ResourceAuthorizationRequest,
@@ -288,17 +312,8 @@ pub(super) fn evaluate<S: PolicyStore + AccountRepository + AuthorizationProfile
     let mut evaluator = crate::AuthzApi::new();
     evaluator.replace_policy_at_version(policy, state.observed_store_version);
     let scoped = evaluator.authorize_resource(request);
-    let inherited =
-        super::registered_resource::native_current_evaluator(state)?.authorize_resource(request);
-    use awaken_iam_contract::AuthorizationDecision::{
-        Allow, Deny, ReauthenticationRequired, RequireApproval,
-    };
-    // Inherited native ceilings constrain a scoped permission, including a
-    // `max_age` withheld at an adjacent server clock reading (ADR-0029).
-    Ok(match (scoped.decision, inherited.decision) {
-        (_, Deny)
-        | (Allow, RequireApproval)
-        | (Allow | RequireApproval, ReauthenticationRequired) => inherited,
-        _ => scoped,
-    })
+    let inherited = super::registered_resource::native_current_state(state)?
+        .evaluator
+        .authorize_resource(request);
+    Ok(apply_inherited_ceiling(scoped, inherited))
 }

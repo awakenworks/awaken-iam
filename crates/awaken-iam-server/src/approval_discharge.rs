@@ -24,7 +24,7 @@
 //! change, revocation, or sandbox re-provision) invalidates all outstanding
 //! tokens in one step — no per-token bookkeeping is needed here.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::access_token::AccessTokenAuthority;
@@ -88,7 +88,7 @@ pub enum DischargeError {
 /// [`verify_capability`]: crate::verify_capability
 pub struct ApprovalDischargeService {
     authority: AccessTokenAuthority,
-    discharged: Mutex<HashSet<String>>,
+    discharged: Mutex<HashMap<String, i64>>,
 }
 
 impl ApprovalDischargeService {
@@ -96,8 +96,22 @@ impl ApprovalDischargeService {
     pub fn new(authority: AccessTokenAuthority) -> Self {
         Self {
             authority,
-            discharged: Mutex::new(HashSet::new()),
+            discharged: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Number of discharged obligation ids currently retained in memory.
+    pub fn discharged_count(&self) -> usize {
+        self.discharged.lock().unwrap().len()
+    }
+
+    /// Evict discharged obligations whose minted capability tokens expired at
+    /// or before `now_unix_secs`, returning the number of removed entries.
+    pub fn prune_expired(&self, now_unix_secs: i64) -> usize {
+        let mut map = self.discharged.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, exp| *exp > now_unix_secs);
+        before - map.len()
     }
 
     /// Discharge a `RequireApproval` obligation as a scope-narrowed,
@@ -121,8 +135,13 @@ impl ApprovalDischargeService {
         request: DischargeRequest,
     ) -> Result<DischargeOutcome, DischargeError> {
         let already = {
-            let mut set = self.discharged.lock().unwrap();
-            !set.insert(request.obligation_id.clone())
+            let mut map = self.discharged.lock().unwrap();
+            if map.contains_key(&request.obligation_id) {
+                true
+            } else {
+                map.insert(request.obligation_id.clone(), request.exp);
+                false
+            }
         };
         if already {
             return Ok(DischargeOutcome::AlreadyDischarged);
@@ -357,5 +376,31 @@ mod tests {
         assert_eq!(claims.obligation.as_deref(), Some("obl_structural"));
         // No parent: this is a root capability (not an attenuated re-delegation).
         assert!(claims.parent.is_none());
+    }
+
+    #[tokio::test]
+    async fn prune_expired_evicts_only_expired_discharged_obligations() {
+        let svc = service();
+        let mut short = request("obl_short");
+        short.exp = 1_900_000_100;
+        let mut long = request("obl_long");
+        long.exp = 1_900_005_000;
+        assert!(matches!(
+            svc.discharge(short).await.unwrap(),
+            DischargeOutcome::Minted(_)
+        ));
+        assert!(matches!(
+            svc.discharge(long).await.unwrap(),
+            DischargeOutcome::Minted(_)
+        ));
+        assert_eq!(svc.discharged_count(), 2);
+
+        assert_eq!(svc.prune_expired(1_900_000_200), 1);
+        assert_eq!(svc.discharged_count(), 1);
+        // Live obligation remains protected against double-discharge.
+        assert_eq!(
+            svc.discharge(request("obl_long")).await.unwrap(),
+            DischargeOutcome::AlreadyDischarged
+        );
     }
 }

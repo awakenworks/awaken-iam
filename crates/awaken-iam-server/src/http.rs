@@ -24,17 +24,18 @@
 //!
 //! [`RouteSpec`]: crate::RouteSpec
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use awaken_iam_contract::{
     AuthorizationOutcome, AuthorizationRequest, BatchAuthorizationRequest,
-    BatchAuthorizationResponse, EntitlementCheckResponse, EntitlementRequest, PolicySnapshot,
+    BatchAuthorizationResponse, EntitlementCheckResponse, EntitlementRequest,
     ResourceAuthorizationRequest, Timestamp, TokenIntrospectionRequest, TokenIntrospectionResponse,
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Query, State},
-    http::StatusCode,
+    http::{StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -49,6 +50,12 @@ use crate::AuthzApi;
 /// behind an [`Arc`] rather than copied or locked per request.
 pub type AuthzState = Arc<AuthzApi>;
 
+#[derive(Clone)]
+struct RouterState {
+    api: AuthzState,
+    snapshot_json: Arc<OnceLock<Bytes>>,
+}
+
 /// Build the [`axum::Router`] that serves the authorization half of the `/v1`
 /// manifest, plus an operational `GET /healthz` liveness probe.
 ///
@@ -57,6 +64,10 @@ pub type AuthzState = Arc<AuthzApi>;
 /// [`awaken_iam_contract`] wire contracts as JSON; a malformed body is rejected by the
 /// `Json` extractor as `400 Bad Request` before reaching the engine.
 pub fn authz_router(state: AuthzState) -> Router {
+    let router_state = RouterState {
+        api: state,
+        snapshot_json: Arc::new(OnceLock::new()),
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/authorize", post(authorize))
@@ -65,7 +76,7 @@ pub fn authz_router(state: AuthzState) -> Router {
         .route("/v1/entitlements/check", post(check_entitlement))
         .route("/v1/authz/snapshot", get(snapshot))
         .route("/v1/tokens/introspect", post(introspect_token))
-        .with_state(state)
+        .with_state(router_state)
 }
 
 /// Serve `router` on an already-bound listener until the process is signalled
@@ -88,34 +99,34 @@ async fn healthz() -> Json<serde_json::Value> {
 
 /// `POST /v1/authorize`.
 async fn authorize(
-    State(api): State<AuthzState>,
+    State(state): State<RouterState>,
     Json(request): Json<AuthorizationRequest>,
 ) -> Json<AuthorizationOutcome> {
-    Json(api.authorize(&request))
+    Json(state.api.authorize(&request))
 }
 
 /// `POST /v1/authorize/resource`.
 async fn authorize_resource(
-    State(api): State<AuthzState>,
+    State(state): State<RouterState>,
     Json(request): Json<ResourceAuthorizationRequest>,
 ) -> Json<AuthorizationOutcome> {
-    Json(api.authorize_resource(&request))
+    Json(state.api.authorize_resource(&request))
 }
 
 /// `POST /v1/authorize/batch`.
 async fn authorize_batch(
-    State(api): State<AuthzState>,
+    State(state): State<RouterState>,
     Json(request): Json<BatchAuthorizationRequest>,
 ) -> Json<BatchAuthorizationResponse> {
-    Json(api.authorize_batch(&request))
+    Json(state.api.authorize_batch(&request))
 }
 
 /// `POST /v1/entitlements/check`.
 async fn check_entitlement(
-    State(api): State<AuthzState>,
+    State(state): State<RouterState>,
     Json(request): Json<EntitlementRequest>,
 ) -> Json<EntitlementCheckResponse> {
-    Json(api.check_entitlement(&request))
+    Json(state.api.check_entitlement(&request))
 }
 
 /// Query string for `GET /v1/authz/snapshot?since={version}`.
@@ -128,23 +139,35 @@ struct SnapshotQuery {
 
 /// `GET /v1/authz/snapshot` — full snapshot, or a conditional fetch when `since`
 /// is supplied (`304 Not Modified` while the policy is unchanged).
-async fn snapshot(State(api): State<AuthzState>, Query(query): Query<SnapshotQuery>) -> Response {
-    match query.since {
-        Some(since) => match api.snapshot_since(since) {
-            Some(snapshot) => Json(snapshot).into_response(),
-            None => StatusCode::NOT_MODIFIED.into_response(),
-        },
-        None => Json::<PolicySnapshot>(api.snapshot()).into_response(),
+async fn snapshot(
+    State(state): State<RouterState>,
+    Query(query): Query<SnapshotQuery>,
+) -> Response {
+    if query
+        .since
+        .is_some_and(|since| state.api.policy_version() <= since)
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
     }
+    let body = state
+        .snapshot_json
+        .get_or_init(|| {
+            Bytes::from(
+                serde_json::to_vec(&state.api.snapshot())
+                    .expect("PolicySnapshot JSON serialization is infallible"),
+            )
+        })
+        .clone();
+    ([(CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// `POST /v1/tokens/introspect` — verify a bearer API token and return its
 /// principal + workspace, or `401 Unauthorized` for any invalid/expired/revoked token.
 async fn introspect_token(
-    State(api): State<AuthzState>,
+    State(state): State<RouterState>,
     Json(request): Json<TokenIntrospectionRequest>,
 ) -> Response {
-    match api.introspect_token(&request, &now_timestamp()) {
+    match state.api.introspect_token(&request, &now_timestamp()) {
         Ok(response) => Json::<TokenIntrospectionResponse>(response).into_response(),
         Err(_) => StatusCode::UNAUTHORIZED.into_response(),
     }
@@ -159,7 +182,9 @@ fn now_timestamp() -> Timestamp {
 mod tests {
     use super::*;
     use crate::{HttpMethod, RouteSpec};
-    use awaken_iam_contract::{AuthorizationDecision, EntitlementDecision, PrincipalRef, ScopeRef};
+    use awaken_iam_contract::{
+        AuthorizationDecision, EntitlementDecision, PolicySnapshot, PrincipalRef, ScopeRef,
+    };
     use awaken_iam_core::{ActionPattern, Effect, Grant, GrantId, GrantSubject};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

@@ -424,37 +424,53 @@ impl ScopeGraph {
     /// cycles accidentally introduced by misregistered parent edges, keeping
     /// evaluation terminating regardless of registration order.
     fn ancestors(&self, scope: &ScopeRef) -> Vec<ScopeRef> {
-        let mut chain = vec![scope.clone()];
-        let mut seen: HashSet<ScopeRef> = HashSet::new();
-        seen.insert(scope.clone());
-        let mut current = scope.clone();
-        while let Some(parent) = self.parent_of(&current) {
-            if !seen.insert(parent.clone()) {
+        let mut chain = Vec::with_capacity(4);
+        chain.push(scope.clone());
+        let mut seen: Option<HashSet<ScopeRef>> = None;
+        while let Some(parent) = self.parent_of(chain.last().expect("chain is non-empty")) {
+            let duplicate = if let Some(seen) = &mut seen {
+                !seen.insert(parent.clone())
+            } else if chain.contains(&parent) {
+                true
+            } else {
+                if chain.len() >= 8 {
+                    let mut set: HashSet<ScopeRef> = chain.iter().cloned().collect();
+                    set.insert(parent.clone());
+                    seen = Some(set);
+                }
+                false
+            };
+            if duplicate {
                 break;
             }
-            chain.push(parent.clone());
-            current = parent;
+            chain.push(parent);
         }
         chain
+    }
+
+    /// Returns the inclusive ancestor chain for an active `request_scope`, or
+    /// `None` when `request_scope` is a retired resource (which no grant covers).
+    pub(crate) fn active_ancestors(&self, request_scope: &ScopeRef) -> Option<Vec<ScopeRef>> {
+        if !self.retired_resources.is_empty()
+            && let ScopeRef::Resource {
+                resource_type,
+                resource_id,
+            } = request_scope
+            && self
+                .retired_resources
+                .contains(&(resource_type.clone(), resource_id.clone()))
+        {
+            return None;
+        }
+        Some(self.ancestors(request_scope))
     }
 
     /// Returns whether a grant issued at `grant_scope` covers a request at
     /// `request_scope`, i.e. `grant_scope` is `request_scope` or one of its
     /// ancestors.
     pub fn covers(&self, grant_scope: &ScopeRef, request_scope: &ScopeRef) -> bool {
-        if let ScopeRef::Resource {
-            resource_type,
-            resource_id,
-        } = request_scope
-            && self
-                .retired_resources
-                .contains(&(resource_type.clone(), resource_id.clone()))
-        {
-            return false;
-        }
-        self.ancestors(request_scope)
-            .iter()
-            .any(|ancestor| ancestor == grant_scope)
+        self.active_ancestors(request_scope)
+            .is_some_and(|ancestors| ancestors.contains(grant_scope))
     }
 }
 
@@ -477,6 +493,17 @@ impl PolicySet {
     /// Create an empty policy set. An empty policy denies every request.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Read-only view of all grants currently in the policy.
+    pub fn grants(&self) -> &[Grant] {
+        &self.grants
+    }
+
+    /// Read-only view of the active authorization profiles composed into this
+    /// policy, avoiding full snapshot cloning when only profiles are needed.
+    pub fn active_profiles(&self) -> &[AuthorizationProfile] {
+        &self.active_profiles
     }
 
     /// Add a grant to the policy.
@@ -544,8 +571,21 @@ impl PolicySet {
         members: impl IntoIterator<Item = PrincipalRef>,
     ) -> &mut Self {
         let mut roster: Vec<PrincipalRef> = Vec::new();
+        let mut seen: Option<HashSet<PrincipalRef>> = None;
         for member in members {
-            if !roster.contains(&member) {
+            let duplicate = if let Some(seen) = &mut seen {
+                !seen.insert(member.clone())
+            } else if roster.contains(&member) {
+                true
+            } else {
+                if roster.len() >= 8 {
+                    let mut set: HashSet<PrincipalRef> = roster.iter().cloned().collect();
+                    set.insert(member.clone());
+                    seen = Some(set);
+                }
+                false
+            };
+            if !duplicate {
                 roster.push(member);
             }
         }
@@ -625,16 +665,19 @@ impl PolicySet {
         &self,
         principal: &PrincipalRef,
         scope: &ScopeRef,
+        ancestors: &[ScopeRef],
         context: Option<&awaken_iam_contract::AuthorizationContext>,
+        evaluated_at_override: Option<i64>,
     ) -> Vec<RoleId> {
         let mut roles: Vec<RoleId> = Vec::new();
-        for binding in self.applicable_role_bindings(principal, scope) {
+        for binding in self.applicable_role_bindings(principal, ancestors) {
             if self.binding_limit_allows(
                 &binding.subject,
                 binding.role,
                 binding.scope,
                 scope,
                 context,
+                evaluated_at_override,
             ) && !roles.contains(binding.role)
             {
                 roles.push(binding.role.clone());
@@ -650,9 +693,12 @@ impl PolicySet {
         principal: &PrincipalRef,
         action: &ActionKey,
         scope: &ScopeRef,
+        ancestors: &[ScopeRef],
         context: Option<&awaken_iam_contract::AuthorizationContext>,
+        evaluated_at_override: Option<i64>,
     ) -> LinkMatches {
-        let held_roles = self.held_roles(principal, scope, context);
+        let held_roles =
+            self.held_roles(principal, scope, ancestors, context, evaluated_at_override);
         let mut matches = LinkMatches::default();
 
         for grant in &self.grants {
@@ -682,11 +728,18 @@ impl PolicySet {
             if !grant.action_pattern.matches(action) {
                 continue;
             }
-            if !self.scope_graph.covers(&grant.scope, scope) {
+            if !ancestors.contains(&grant.scope) {
                 continue;
             }
 
-            match self.constraint_matches(grant, principal, scope, context) {
+            match self.constraint_matches(
+                grant,
+                principal,
+                scope,
+                ancestors,
+                context,
+                evaluated_at_override,
+            ) {
                 ConstraintMatch::Matches => {}
                 ConstraintMatch::Excluded => continue,
                 ConstraintMatch::MissingFacts if grant.effect == Effect::Allow => continue,
@@ -743,7 +796,7 @@ impl PolicySet {
         action: &ActionKey,
         scope: &ScopeRef,
     ) -> AuthorizationTrace {
-        self.evaluate_chain_context(chain, action, scope, None)
+        self.evaluate_chain_context(chain, action, scope, None, None)
     }
 
     fn evaluate_chain_context(
@@ -752,6 +805,7 @@ impl PolicySet {
         action: &ActionKey,
         scope: &ScopeRef,
         context: Option<&awaken_iam_contract::AuthorizationContext>,
+        evaluated_at_override: Option<i64>,
     ) -> AuthorizationTrace {
         if self.profile_governs(action) && !self.scope_kind_allowed(action, scope) {
             return AuthorizationTrace {
@@ -771,6 +825,15 @@ impl PolicySet {
                 obligation: None,
             };
         }
+        let Some(ancestors) = self.scope_graph.active_ancestors(scope) else {
+            return AuthorizationTrace {
+                decision: AuthorizationDecision::Deny,
+                reason: DecisionReason::DefaultDeny,
+                matched_grants: Vec::new(),
+                matched_roles: Vec::new(),
+                obligation: None,
+            };
+        };
 
         let mut deny_grants: Vec<GrantId> = Vec::new();
         let mut deny_roles: Vec<RoleId> = Vec::new();
@@ -783,7 +846,14 @@ impl PolicySet {
         let mut unavailable_grants = Vec::new();
 
         for principal in chain {
-            let link = self.link_matches(principal, action, scope, context);
+            let link = self.link_matches(
+                principal,
+                action,
+                scope,
+                &ancestors,
+                context,
+                evaluated_at_override,
+            );
             if !link.is_permitted() {
                 any_unmatched = true;
             }
@@ -962,9 +1032,63 @@ impl PolicySet {
     /// answers. The snapshot `version` is metadata for the caller's freshness
     /// fence and is not retained in the rebuilt policy.
     pub fn from_snapshot(snapshot: &PolicySnapshot) -> Self {
+        let mut policy = Self::from_snapshot_base(snapshot);
+        policy.install_profiles_metadata(&snapshot.active_profiles);
+        policy
+    }
+
+    pub(crate) fn from_snapshot_base(snapshot: &PolicySnapshot) -> Self {
         let mut policy = Self::new();
-        for grant in &snapshot.grants {
-            policy.add_grant(Grant {
+        policy.grants.reserve(snapshot.grants.len());
+        policy.role_bindings.reserve(snapshot.role_bindings.len());
+        policy
+            .group_role_bindings
+            .reserve(snapshot.group_role_bindings.len());
+        policy.add_snapshot_items(
+            &snapshot.grants,
+            &snapshot.role_bindings,
+            &snapshot.group_rosters,
+            &snapshot.group_role_bindings,
+            &snapshot.scope_graph.resource_parents,
+        );
+        let graph = policy.scope_graph_mut();
+        for edge in &snapshot.scope_graph.namespace_orgs {
+            graph.assign_namespace(edge.namespace_id.clone(), edge.org_id.clone());
+        }
+        for edge in &snapshot.scope_graph.workspace_orgs {
+            graph.assign_workspace(edge.workspace_id.clone(), edge.org_id.clone());
+        }
+        for retired in &snapshot.scope_graph.retired_resources {
+            graph.retire_resource(retired.resource_type.clone(), retired.resource_id.clone());
+        }
+        policy
+    }
+
+    pub(crate) fn apply_profiles(&mut self, profiles: &[AuthorizationProfile]) {
+        for profile in profiles {
+            let document = &profile.document;
+            self.add_snapshot_items(
+                &document.grants,
+                &document.role_bindings,
+                &document.group_rosters,
+                &document.group_role_bindings,
+                &document.resource_model.edges,
+            );
+        }
+        self.install_profiles_metadata(profiles);
+    }
+
+    fn add_snapshot_items(
+        &mut self,
+        grants: &[GrantSnapshot],
+        role_bindings: &[RoleBindingSnapshot],
+        group_rosters: &[GroupRosterSnapshot],
+        group_role_bindings: &[GroupRoleBindingSnapshot],
+        resource_parents: &[ResourceParentEdge],
+    ) {
+        self.grants.reserve(grants.len());
+        for grant in grants {
+            self.add_grant(Grant {
                 id: GrantId(grant.id.clone()),
                 subject: match &grant.subject {
                     GrantSubjectRef::Principal { principal } => {
@@ -982,61 +1106,54 @@ impl PolicySet {
                 effect: effect_from_wire(grant.effect),
             });
         }
-        for binding in &snapshot.role_bindings {
-            policy.bind_role(RoleBinding {
+        self.role_bindings.reserve(role_bindings.len());
+        for binding in role_bindings {
+            self.bind_role(RoleBinding {
                 principal: binding.principal.clone(),
                 role: RoleId(binding.role_id.clone()),
                 scope: binding.scope.clone(),
             });
         }
-        for roster in &snapshot.group_rosters {
-            policy.set_group_roster(
+        for roster in group_rosters {
+            self.set_group_roster(
                 GroupId(roster.group_id.clone()),
                 roster.members.iter().cloned(),
             );
         }
-        for binding in &snapshot.group_role_bindings {
-            policy.bind_group_role(GroupRoleBinding {
+        self.group_role_bindings.reserve(group_role_bindings.len());
+        for binding in group_role_bindings {
+            self.bind_group_role(GroupRoleBinding {
                 group: GroupId(binding.group_id.clone()),
                 role: RoleId(binding.role_id.clone()),
                 scope: binding.scope.clone(),
             });
         }
-        let graph = policy.scope_graph_mut();
-        for edge in &snapshot.scope_graph.namespace_orgs {
-            graph.assign_namespace(edge.namespace_id.clone(), edge.org_id.clone());
-        }
-        for edge in &snapshot.scope_graph.workspace_orgs {
-            graph.assign_workspace(edge.workspace_id.clone(), edge.org_id.clone());
-        }
-        for edge in &snapshot.scope_graph.resource_parents {
+        let graph = self.scope_graph_mut();
+        for edge in resource_parents {
             graph.assign_resource_parent(
                 edge.resource_type.clone(),
                 edge.resource_id.clone(),
                 edge.parent.clone(),
             );
         }
-        for retired in &snapshot.scope_graph.retired_resources {
-            graph.retire_resource(retired.resource_type.clone(), retired.resource_id.clone());
-        }
-        for profile in &snapshot.active_profiles {
-            for constraint in &profile.document.grant_constraints {
-                policy
-                    .grant_constraints
-                    .insert(GrantId(constraint.grant_id.clone()), constraint.clone());
-            }
-            policy
-                .binding_limits
-                .extend(profile.document.binding_limits.clone());
-            policy.install_profile_rules(profile);
-        }
-        policy
     }
 
-    fn install_profile_rules(&mut self, profile: &AuthorizationProfile) {
-        self.active_profiles
-            .retain(|active| active.namespace != profile.namespace);
-        self.active_profiles.push(profile.clone());
+    fn install_profiles_metadata(&mut self, profiles: &[AuthorizationProfile]) {
+        for profile in profiles {
+            for constraint in &profile.document.grant_constraints {
+                self.grant_constraints
+                    .insert(GrantId(constraint.grant_id.clone()), constraint.clone());
+            }
+            self.binding_limits
+                .extend(profile.document.binding_limits.clone());
+            self.active_profiles
+                .retain(|active| active.namespace != profile.namespace);
+            self.active_profiles.push(profile.clone());
+        }
+        self.rebuild_action_scope_rules();
+    }
+
+    fn rebuild_action_scope_rules(&mut self) {
         self.action_scope_rules.clear();
         for active in &self.active_profiles {
             for rule in &active.document.action_scope_rules {

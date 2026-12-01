@@ -81,14 +81,24 @@ impl AuthorizationProfileAdmin {
         {
             return Err(ProfileAdminError::NotFound);
         }
-        for profile in self.repository.list_profiles(namespace)? {
+        let profiles = self.repository.list_profiles(namespace)?;
+        for profile in &profiles {
             validate_scoped_document(namespace, workspace, &profile.document)?;
         }
+        let has_published_revision = profiles.iter().any(|profile| {
+            matches!(
+                profile.lifecycle,
+                ProfileLifecycle::Active | ProfileLifecycle::Retired
+            )
+        });
+        let active = profiles
+            .into_iter()
+            .find(|profile| profile.lifecycle == ProfileLifecycle::Active);
         Ok(awaken_iam_contract::ScopedAuthorizationProfileBaseline {
             namespace: namespace.clone(),
             workspace_id: workspace.clone(),
-            active: self.active(namespace)?,
-            has_published_revision: self.publication_state(namespace)?.has_published_revision,
+            active,
+            has_published_revision,
         })
     }
 
@@ -172,23 +182,20 @@ impl AuthorizationProfileAdmin {
         let intent = self
             .scoped_publication(namespace, key)?
             .ok_or(ProfileAdminError::NotFound)?;
-        let profile = self
+        let (lifecycle, checksum) = self
             .repository
-            .get_profile(namespace, intent.revision)?
+            .profile_metadata(namespace, intent.revision)?
             .ok_or(ProfileAdminError::NotFound)?;
-        if profile.checksum != intent.checksum {
+        if checksum != intent.checksum {
             return Err(ProfileAdminError::Repository(
                 "publication intent checksum mismatch".into(),
             ));
         }
-        let current = self
-            .repository
-            .active_profile(namespace)?
-            .map(|profile| profile.revision);
+        let current = self.repository.active_profile_revision(namespace)?;
         let status = if current == Some(intent.revision) {
             ScopedAuthorizationProfileStatus::Active
         } else if matches!(
-            profile.lifecycle,
+            lifecycle,
             ProfileLifecycle::Active | ProfileLifecycle::Retired
         ) {
             if current.is_some() {
@@ -240,7 +247,7 @@ impl AuthorizationProfileAdmin {
         expected_policy_version: u64,
     ) -> Result<Vec<ScopedAuthorizationProfileReceipt>, ProfileAdminError> {
         let mut intents = Vec::with_capacity(targets.len());
-        let mut profiles = authz.snapshot().active_profiles;
+        let mut profiles = authz.active_profiles().to_vec();
         for (intent, mut profile) in targets {
             if profile.namespace != intent.namespace
                 || profile.revision != intent.revision
@@ -285,16 +292,16 @@ impl AuthorizationProfileAdmin {
             .scoped_publication(namespace, key)?
             .filter(|intent| &intent.workspace_id == workspace)
             .ok_or(ProfileAdminError::NotFound)?;
-        let profile = self
+        let (lifecycle, checksum) = self
             .repository
-            .get_profile(namespace, intent.revision)?
+            .profile_metadata(namespace, intent.revision)?
             .ok_or(ProfileAdminError::NotFound)?;
-        if profile.checksum != intent.checksum {
+        if checksum != intent.checksum {
             return Err(ProfileAdminError::Repository(
                 "publication intent checksum mismatch".into(),
             ));
         }
-        if profile.lifecycle == ProfileLifecycle::Retired {
+        if lifecycle == ProfileLifecycle::Retired {
             return self.scoped_publication_receipt(namespace, key);
         }
         match self.retire(authz, base, namespace, intent.revision) {

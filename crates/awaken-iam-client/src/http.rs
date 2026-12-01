@@ -413,6 +413,18 @@ impl AuthzTransport for HttpAuthzTransport {
         Self::decode(response)
     }
 
+    fn fetch_snapshot_since(&self, since: u64) -> Result<Option<PolicySnapshot>, RemoteError> {
+        let mut url = reqwest::Url::parse(&self.url("/v1/authz/snapshot"))
+            .map_err(|error| RemoteError::new(format!("invalid IAM snapshot URL: {error}")))?;
+        url.query_pairs_mut()
+            .append_pair("since", &since.to_string());
+        let response = self.send_with_retry(|| self.client.get(url.clone()))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        Self::decode(response).map(Some)
+    }
+
     fn register_resource_model(
         &self,
         registration: &ProductResourceModelRequest,

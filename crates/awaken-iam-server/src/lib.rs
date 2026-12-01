@@ -1,5 +1,63 @@
 //! Server assembly seam for Awaken IAM.
 
+/// Default upper bound on in-memory event/audit rings retained on long-lived
+/// server API structs. Durable audit records are written to the backing store;
+/// this cap prevents unbounded heap growth in long-running daemons.
+pub const DEFAULT_IN_MEMORY_EVENT_LIMIT: usize = 4_096;
+
+/// Contiguous, chronologically ordered bounded log preserving `&[T]` access
+/// while capping retained memory.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedLog<T> {
+    items: Vec<T>,
+    limit: usize,
+}
+
+impl<T> BoundedLog<T> {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        if self.items.len() > limit {
+            let drop_count = self.items.len() - limit;
+            self.items.drain(..drop_count);
+        }
+    }
+
+    pub(crate) fn push(&mut self, item: T) {
+        if self.limit == 0 {
+            self.items.clear();
+            return;
+        }
+        if self.items.len() >= self.limit {
+            let drop_count = self.items.len() - self.limit + 1;
+            self.items.drain(..drop_count);
+        }
+        self.items.push(item);
+    }
+
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = T>) {
+        if self.limit == 0 {
+            self.items.clear();
+            return;
+        }
+        self.items.extend(items);
+        if self.items.len() > self.limit {
+            let drop_count = self.items.len() - self.limit;
+            self.items.drain(..drop_count);
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        &self.items
+    }
+}
+
 mod access_token;
 mod admin_api;
 mod admin_http;

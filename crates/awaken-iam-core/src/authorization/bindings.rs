@@ -12,15 +12,15 @@ impl PolicySet {
     pub(super) fn applicable_role_bindings<'a>(
         &'a self,
         principal: &'a PrincipalRef,
-        scope: &'a ScopeRef,
+        ancestors: &'a [ScopeRef],
     ) -> impl Iterator<Item = ApplicableRoleBinding<'a>> + 'a {
         let direct = self
             .role_bindings
             .iter()
             .filter(move |binding| {
                 &binding.principal == principal
-                    && self.scope_graph.covers(&binding.scope, scope)
-                    && self.bundle_owner_allows(&binding.role, scope)
+                    && ancestors.contains(&binding.scope)
+                    && self.bundle_owner_allows(&binding.role, ancestors)
             })
             .map(move |binding| ApplicableRoleBinding {
                 role: &binding.role,
@@ -35,8 +35,8 @@ impl PolicySet {
             .iter()
             .filter(move |binding| {
                 self.group_contains(&binding.group, principal)
-                    && self.scope_graph.covers(&binding.scope, scope)
-                    && self.bundle_owner_allows(&binding.role, scope)
+                    && ancestors.contains(&binding.scope)
+                    && self.bundle_owner_allows(&binding.role, ancestors)
             })
             .map(|binding| ApplicableRoleBinding {
                 role: &binding.role,

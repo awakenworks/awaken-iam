@@ -127,14 +127,18 @@ impl PolicySet {
                 broadening_reasons: reasons,
             });
         }
+        let Some(ancestors) = self.scope_graph.active_ancestors(&request.request.scope) else {
+            return Ok(ResourceCandidatePlan {
+                predicate: Predicate::None,
+                broadening_reasons: reasons,
+            });
+        };
         let mut chain = Vec::new();
         for principal in request.request.principal_chain() {
             let mut alternatives = Vec::new();
             for grant in &self.grants {
                 if !grant.action_pattern.matches(&request.request.action)
-                    || !self
-                        .scope_graph
-                        .covers(&grant.scope, &request.request.scope)
+                    || !ancestors.contains(&grant.scope)
                 {
                     continue;
                 }
@@ -152,7 +156,7 @@ impl PolicySet {
                 let term = match self.grant_candidate(
                     grant,
                     principal,
-                    &request.request.scope,
+                    &ancestors,
                     &mut budget,
                     &mut reasons,
                 ) {
@@ -270,7 +274,7 @@ impl PolicySet {
         &self,
         grant: &Grant,
         principal: &PrincipalRef,
-        scope: &ScopeRef,
+        ancestors: &[ScopeRef],
         budget: &mut Budget,
         reasons: &mut Vec<Reason>,
     ) -> Result<Predicate, Limit> {
@@ -284,7 +288,7 @@ impl PolicySet {
             GrantSubject::Role(role) => {
                 let mut paths = Vec::new();
                 for binding in self
-                    .applicable_role_bindings(principal, scope)
+                    .applicable_role_bindings(principal, ancestors)
                     .filter(|binding| binding.role == role)
                 {
                     let limit = self.binding_candidate(

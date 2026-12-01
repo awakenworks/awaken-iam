@@ -168,6 +168,60 @@ impl<B: SqlConn> AuthorizationProfileRepository for SqlStore<B> {
             .collect()
     }
 
+    fn has_published_revision(&self, namespace: &NamespaceId) -> RepositoryResult<bool> {
+        if self.active_revision(namespace)?.is_some() {
+            return Ok(true);
+        }
+        let sql = format!(
+            "SELECT namespace FROM {} WHERE namespace = ? AND lifecycle IN ('active', 'retired') LIMIT 1",
+            self.table("authorization_profiles")
+        );
+        Ok(!self
+            .backend
+            .query(&sql, &[p(namespace.0.clone())])?
+            .is_empty())
+    }
+
+    fn max_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        let sql = format!(
+            "SELECT MAX(revision) FROM {} WHERE namespace = ?",
+            self.table("authorization_profiles")
+        );
+        let rows = self.backend.query(&sql, &[p(namespace.0.clone())])?;
+        rows.first()
+            .and_then(|row| row.first())
+            .and_then(Option::as_deref)
+            .map(parse_revision)
+            .transpose()
+    }
+
+    fn active_profile_revision(&self, namespace: &NamespaceId) -> RepositoryResult<Option<u64>> {
+        self.active_revision(namespace)
+    }
+
+    fn profile_metadata(
+        &self,
+        namespace: &NamespaceId,
+        revision: u64,
+    ) -> RepositoryResult<Option<(ProfileLifecycle, String)>> {
+        let sql = format!(
+            "SELECT lifecycle, checksum FROM {} WHERE namespace = ? AND revision = ?",
+            self.table("authorization_profiles")
+        );
+        let rows = self
+            .backend
+            .query(&sql, &[p(namespace.0.clone()), p(revision_key(revision))])?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let mut lifecycle = decode_lifecycle(&req(row, 0, "profile lifecycle")?)?;
+        let checksum = req(row, 1, "profile checksum")?;
+        if self.active_revision(namespace)? == Some(revision) {
+            lifecycle = ProfileLifecycle::Active;
+        }
+        Ok(Some((lifecycle, checksum)))
+    }
+
     fn set_profile_lifecycle(
         &self,
         namespace: &NamespaceId,
@@ -330,7 +384,19 @@ impl<B: SqlConn> AuthorizationProfileRepository for SqlStore<B> {
         let Some(revision) = self.active_revision(namespace)? else {
             return Ok(None);
         };
-        self.get_profile(namespace, revision)
+        let sql = format!(
+            "SELECT namespace, revision, lifecycle, CAST(document AS TEXT), checksum, created_at \
+             FROM {} WHERE namespace = ? AND revision = ?",
+            self.table("authorization_profiles")
+        );
+        let rows = self
+            .backend
+            .query(&sql, &[p(namespace.0.clone()), p(revision_key(revision))])?;
+        let mut profile = rows.first().map(decode_profile).transpose()?;
+        if let Some(profile) = &mut profile {
+            profile.lifecycle = ProfileLifecycle::Active;
+        }
+        Ok(profile)
     }
 
     fn active_profiles(&self) -> RepositoryResult<Vec<AuthorizationProfile>> {
@@ -363,10 +429,10 @@ impl<B: SqlConn> SqlStore<B> {
         expected_active_revision: Option<u64>,
         reject_retired_initial: bool,
     ) -> RepositoryResult<(Option<u64>, u64)> {
-        let target = self
-            .get_profile(namespace, revision)?
+        let (target_lifecycle, _) = self
+            .profile_metadata(namespace, revision)?
             .ok_or_else(|| RepositoryError::NotFound("profile revision not found".into()))?;
-        if target.lifecycle == ProfileLifecycle::Draft {
+        if target_lifecycle == ProfileLifecycle::Draft {
             return Err(RepositoryError::Conflict(
                 "profile revision is not validated".into(),
             ));

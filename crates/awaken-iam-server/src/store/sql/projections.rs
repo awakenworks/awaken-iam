@@ -446,11 +446,7 @@ impl<B: SqlConn> SqlStore<B> {
             self.ensure_scope_owner(transaction, batch, &edge.parent, &edge_keys)?;
             if old_edges.contains(&key) {
                 let existing = self
-                    .read_edges_with(|sql, params| transaction.query(sql, params))?
-                    .into_iter()
-                    .find(|candidate| {
-                        candidate.resource_type.0 == key.0 && candidate.resource_id.0 == key.1
-                    });
+                    .read_edge_with(key.0, key.1, |sql, params| transaction.query(sql, params))?;
                 if existing.is_none_or(|existing| existing.parent != edge.parent) {
                     return Err(RepositoryError::Conflict(
                         "projection cannot silently reparent a resource".into(),
@@ -477,6 +473,11 @@ impl<B: SqlConn> SqlStore<B> {
             }
         }
         let mut retirement_keys = BTreeSet::new();
+        let all_edges = if batch.retirements.is_empty() {
+            Vec::new()
+        } else {
+            self.read_edges_with(|sql, params| transaction.query(sql, params))?
+        };
         for retired in &batch.retirements {
             let key = (
                 retired.resource_type.0.as_str(),
@@ -501,14 +502,10 @@ impl<B: SqlConn> SqlStore<B> {
             if self.resource_tombstone(transaction, key)?.is_some() {
                 return Err(RepositoryError::Conflict("resource already retired".into()));
             }
-            if self
-                .read_edges_with(|sql, params| transaction.query(sql, params))?
-                .iter()
-                .any(|edge| {
-                    matches!(&edge.parent, ScopeRef::Resource { resource_type, resource_id }
-                    if resource_type.0 == key.0 && resource_id.0 == key.1)
-                })
-            {
+            if all_edges.iter().any(|edge| {
+                matches!(&edge.parent, ScopeRef::Resource { resource_type, resource_id }
+                if resource_type.0 == key.0 && resource_id.0 == key.1)
+            }) {
                 return Err(RepositoryError::Conflict(
                     "retire child resources before their parent".into(),
                 ));

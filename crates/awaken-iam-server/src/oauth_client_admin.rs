@@ -100,7 +100,7 @@ pub struct IssuedClientSecret {
 pub struct OAuthClientAdminApi<S> {
     store: S,
     version: u64,
-    events: Vec<OAuthClientEvent>,
+    events: crate::BoundedLog<OAuthClientEvent>,
 }
 
 impl<S> OAuthClientAdminApi<S>
@@ -112,8 +112,16 @@ where
         Self {
             store,
             version: 1,
-            events: Vec::new(),
+            events: crate::BoundedLog::new(crate::DEFAULT_IN_MEMORY_EVENT_LIMIT),
         }
+    }
+
+    /// Cap the number of in-memory [`OAuthClientEvent`]s retained by this
+    /// instance. Durable audit records continue to be written to `store`.
+    #[must_use]
+    pub fn with_event_retention_limit(mut self, limit: usize) -> Self {
+        self.events.set_limit(limit);
+        self
     }
 
     /// The current monotonic snapshot version. It advances by one on every
@@ -124,7 +132,7 @@ where
 
     /// The domain events emitted so far, in application order.
     pub fn events(&self) -> &[OAuthClientEvent] {
-        &self.events
+        self.events.as_slice()
     }
 
     /// Read-only access to the underlying store.
