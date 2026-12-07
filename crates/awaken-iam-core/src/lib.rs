@@ -26,6 +26,8 @@ pub use personal_delegation::{
     validate_personal_consent,
 };
 mod resource_model;
+mod scope_path;
+mod scoped_grant;
 mod session;
 mod shadow;
 pub mod smoke;
@@ -104,6 +106,13 @@ pub use repositories::{
     seed_roles,
 };
 pub use resource_model::{ResourceEdge, ResourceModel, ResourceTypeDef};
+pub use scope_path::{
+    BoundaryViolation, PermissionBoundary, ScopePath, ScopePathError, ScopePattern,
+};
+pub use scoped_grant::{
+    IssueScopedGrant, ScopedDecision, ScopedDecisionReason, ScopedDenyRule, ScopedGrant,
+    ScopedGrantError, evaluate_scoped_access, issue_scoped_grant,
+};
 pub use session::{
     EstablishSession, IssuedSession, SessionMinter, canonical_unix_seconds, hash_session_token,
     session_authentication,

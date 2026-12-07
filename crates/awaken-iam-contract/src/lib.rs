@@ -18,6 +18,7 @@ mod protocol;
 mod registered_resource;
 mod resource_authorization;
 mod resource_candidates;
+mod scope_path;
 pub use personal_delegation::{
     AuthorizePersonalDelegation, CreatePersonalDelegation, ListPersonalDelegations,
     MintPersonalDelegationToken, PersonalDelegation, PersonalDelegationOwnerView,
@@ -35,6 +36,7 @@ pub use resource_candidates::{
     ResourceAuthorizationMode, ResourceCandidateEvaluation, ResourceCandidatePlan,
     ResourceCandidatePredicate, ResourceCandidateReason, ResourceCandidateRequest,
 };
+pub use scope_path::{ScopePath, ScopePathError, ScopePattern};
 mod trust;
 
 pub use resource_authorization::{

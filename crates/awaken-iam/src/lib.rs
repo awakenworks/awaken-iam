@@ -22,25 +22,28 @@ pub use awaken_iam_contract::{
     ProductSpaceRef, ProjectId, RefreshToken, RefreshTokenChainId, RefreshTokenId,
     RefreshTokenView, ResourceId, ResourceModelRegistered, ResourceModelRegistration,
     ResourceParentEdge, ResourceProvision, ResourceType, ResourceTypeRegistration,
-    RetireProductSpacePlacement, RoleBindingSnapshot, ScopeGraphSnapshot, ScopeRef, Session,
-    SessionId, SessionView, SignerKey, SignerKeyAlgorithm, SignerKeyFingerprint, SignerKeyId,
-    SignerKeyStatus, Timestamp, UpdateDirectoryNode, WorkspaceId,
+    RetireProductSpacePlacement, RoleBindingSnapshot, ScopeGraphSnapshot, ScopePath,
+    ScopePathError, ScopePattern, ScopeRef, Session, SessionId, SessionView, SignerKey,
+    SignerKeyAlgorithm, SignerKeyFingerprint, SignerKeyId, SignerKeyStatus, Timestamp,
+    UpdateDirectoryNode, WorkspaceId,
 };
 pub use awaken_iam_core::{
     ActionPattern, AuditEvent, AuditLedger, AuditSink, AuthorizedGrant, BeginLogin,
-    ConsumerNamespaces, DecisionTrace, DirectoryInvariant, DirectoryNode, DirectoryRepository,
-    DomainEvent, Effect, EntitlementCatalog, EntitlementEngine, EntitlementMode,
-    EntitlementOutcome, EntitlementProvider, EntitlementReason, EntitlementResolver, EntropySource,
-    EstablishSession, GenericOAuthProvider, GenericOAuthSecrets, Grant, GrantId, GrantSubject,
-    IamCore, IamError, IdentityDirectory, IssuedAuthorizationCode, IssuedLogin, IssuedSession,
-    LicenseEntitlements, LoginAttempt, LoginBinding, LoginSecrets, NamespaceGrant,
-    NamespaceTrustDirectory, OAuthAuthorizationRequest, OAuthAuthorizationServer,
-    OAuthChallengeService, OAuthClientRegistry, OAuthProviderError, OsEntropy, PkceChallenge,
+    BoundaryViolation, ConsumerNamespaces, DecisionTrace, DirectoryInvariant, DirectoryNode,
+    DirectoryRepository, DomainEvent, Effect, EntitlementCatalog, EntitlementEngine,
+    EntitlementMode, EntitlementOutcome, EntitlementProvider, EntitlementReason,
+    EntitlementResolver, EntropySource, EstablishSession, GenericOAuthProvider,
+    GenericOAuthSecrets, Grant, GrantId, GrantSubject, IamCore, IamError, IdentityDirectory,
+    IssueScopedGrant, IssuedAuthorizationCode, IssuedLogin, IssuedSession, LicenseEntitlements,
+    LoginAttempt, LoginBinding, LoginSecrets, NamespaceGrant, NamespaceTrustDirectory,
+    OAuthAuthorizationRequest, OAuthAuthorizationServer, OAuthChallengeService,
+    OAuthClientRegistry, OAuthProviderError, OsEntropy, PermissionBoundary, PkceChallenge,
     PkceMethod, Plan, PlanId, PlanTier, PolicySet, Quota, RateLimit, RateWindow, RegisteredClient,
     RepositoryError, RepositoryResult, ResourceEdge, ResourceModel, ResourceTypeDef, RoleBinding,
-    RoleDef, RoleId, SessionDirectory, SessionMinter, ShadowAuthorizer, ShadowOutcome,
+    RoleDef, RoleId, ScopedDecision, ScopedDecisionReason, ScopedDenyRule, ScopedGrant,
+    ScopedGrantError, SessionDirectory, SessionMinter, ShadowAuthorizer, ShadowOutcome,
     ShadowReport, TokenRedemption, TrustError, action_namespace, apply_resource_provision,
-    hash_session_token, seed_roles,
+    evaluate_scoped_access, hash_session_token, issue_scoped_grant, seed_roles,
 };
 pub use awaken_iam_preset::{
     ANTHROPIC_ROLE_IDS, AWAKEN_RUNTIME_NAMESPACES, AWAKEN_RUNTIME_ROLE_IDS,
@@ -83,5 +86,41 @@ mod tests {
             scope: ScopeRef::Global,
         });
         assert_eq!(decision, AuthorizationDecision::Deny);
+    }
+
+    #[test]
+    fn facade_reexports_scope_boundary_and_scoped_grant_primitives() {
+        let scope = ScopePath::parse("region:/320500/320506/G01").unwrap();
+        let boundary = PermissionBoundary {
+            boundary_id: "bnd_facade".into(),
+            allowed_actions: vec!["field.*".into()],
+            allowed_scopes: vec![ScopePattern::parse("region:/320500/320506/*").unwrap()],
+        };
+        let grant = issue_scoped_grant(
+            Some(&boundary),
+            IssueScopedGrant {
+                grant_id: "sg_facade".into(),
+                tenant_id: "tenant_1".into(),
+                issuer_id: "admin_1".into(),
+                grantee_id: "user_1".into(),
+                actions: vec!["field.read".into()],
+                scopes: vec![ScopePattern::parse("region:/320500/320506/G01").unwrap()],
+                issued_at_epoch_secs: 100,
+                expires_at_epoch_secs: 200,
+                reason: "temporary audit".into(),
+            },
+        )
+        .unwrap();
+        let decision = evaluate_scoped_access(
+            "field.read",
+            &scope,
+            150,
+            &[],
+            false,
+            Some(&boundary),
+            std::slice::from_ref(&grant),
+        );
+        assert!(decision.is_allowed());
+        assert_eq!(decision.reason, ScopedDecisionReason::AllowedByScopedGrant);
     }
 }
