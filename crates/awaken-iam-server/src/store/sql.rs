@@ -180,7 +180,27 @@ impl<B: SqlConn> SqlStore<B> {
         }
         Ok(Self { backend, prefix })
     }
+}
 
+impl<B: SqlConn + super::MigrationExecutor> SqlStore<B> {
+    /// Whether every planned IAM migration is recorded in this store's ledger
+    /// with a matching checksum.
+    pub fn migrations_applied(&self) -> RepositoryResult<bool> {
+        super::migration::migrations_applied(&self.backend, &self.prefix)
+    }
+
+    /// Readiness probe backed by [`Self::migrations_applied`], failing closed
+    /// when migrations are incomplete, drifted, or the store is unreachable.
+    pub fn readiness(&self) -> super::Readiness {
+        match self.migrations_applied() {
+            Ok(true) => super::Readiness::ready(),
+            Ok(false) => super::Readiness::not_ready("migrations not fully applied"),
+            Err(err) => super::Readiness::not_ready(format!("store unreachable: {err}")),
+        }
+    }
+}
+
+impl<B: SqlConn> SqlStore<B> {
     fn read_org_with(
         &self,
         id: &OrgId,

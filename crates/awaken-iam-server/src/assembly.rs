@@ -212,35 +212,6 @@ const ADMIN_ROUTES: &[RouteSpec] = &[
     RouteSpec::post("/v1/admin/authz/profiles/{namespace}/{revision}/rollback"),
 ];
 
-/// The Anthropic-compatible Admin API surface (ADR-0008 decision 6).
-///
-/// These render the same one model the `/v1/admin/*` routes administer, but in
-/// the Anthropic Claude platform's shape: `/v1/organizations/...` paths and
-/// verbs, `x-api-key` / `Bearer org:admin` auth, typed object envelopes, cursor
-/// pagination, and prefixed ids. Member / workspace-member / API-key /
-/// service-account operations are [`RoleBinding`](crate::AnthropicAdminApi) edits
-/// over the policy PAP; federation issuers/rules project the trusted-issuer
-/// token-exchange model. Like [`ADMIN_ROUTES`] it is the console <-> daemon
-/// management seam, mounted only in the [`Standalone`](Deployment::Standalone)
-/// deployment.
-const ORG_ADMIN_ROUTES: &[RouteSpec] = &[
-    RouteSpec::get("/v1/organizations/users"),
-    RouteSpec::get("/v1/organizations/users/{user_id}"),
-    RouteSpec::post("/v1/organizations/users/{user_id}"),
-    RouteSpec::delete("/v1/organizations/users/{user_id}"),
-    RouteSpec::get("/v1/organizations/workspaces/{workspace_id}/members"),
-    RouteSpec::post("/v1/organizations/workspaces/{workspace_id}/members"),
-    RouteSpec::get("/v1/organizations/workspaces/{workspace_id}/members/{user_id}"),
-    RouteSpec::delete("/v1/organizations/workspaces/{workspace_id}/members/{user_id}"),
-    RouteSpec::get("/v1/organizations/api_keys"),
-    RouteSpec::post("/v1/organizations/api_keys/{api_key_id}"),
-    RouteSpec::get("/v1/organizations/service_accounts"),
-    RouteSpec::post("/v1/organizations/service_accounts"),
-    RouteSpec::delete("/v1/organizations/service_accounts/{service_account_id}"),
-    RouteSpec::get("/v1/organizations/federation_issuers"),
-    RouteSpec::get("/v1/organizations/federation_rules"),
-];
-
 /// The operational health probes the load balancer and orchestrator route on.
 ///
 /// Unversioned by convention (`/healthz`, `/readyz`) so probes are stable across
@@ -439,7 +410,6 @@ impl<Pool: MigrationExecutor> IamAssembly<Pool> {
             .collect();
         if self.deployment == Deployment::Standalone {
             routes.extend(ADMIN_ROUTES.iter().copied());
-            routes.extend(ORG_ADMIN_ROUTES.iter().copied());
         }
         routes.extend(OPS_ROUTES.iter().copied());
         routes
@@ -606,11 +576,11 @@ mod tests {
             embedded.store().plan(),
             "both deployments render the identical iam.* plan"
         );
-        // The daemon's manifest is the embedded surface plus the admin and the
-        // Anthropic-compatible org-admin routes.
+        // The daemon's manifest is the embedded surface plus the standalone
+        // policy-administration routes.
         assert_eq!(
             daemon.routes().len(),
-            embedded.routes().len() + ADMIN_ROUTES.len() + ORG_ADMIN_ROUTES.len()
+            embedded.routes().len() + ADMIN_ROUTES.len()
         );
         for spec in embedded.routes() {
             assert!(
@@ -713,38 +683,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn standalone_mounts_the_anthropic_org_admin_surface() {
-        let embedded = IamAssembly::embedded(RecordingExecutor::new()).expect("embedded");
-        let daemon = IamDaemon::start(RecordingExecutor::new()).expect("daemon");
-        let standalone = daemon.routes();
+    #[tokio::test]
+    async fn every_canonical_manifest_route_is_bound_on_the_composed_router() {
+        use std::sync::{Arc, Mutex};
 
-        // The Anthropic-compatible surface lives under /v1/organizations and is
-        // served only by the standalone daemon.
-        assert!(standalone.contains(&RouteSpec::get("/v1/organizations/users")));
-        assert!(standalone.contains(&RouteSpec::delete("/v1/organizations/users/{user_id}")));
-        assert!(standalone.contains(&RouteSpec::get(
-            "/v1/organizations/workspaces/{workspace_id}/members"
-        )));
-        assert!(standalone.contains(&RouteSpec::get("/v1/organizations/api_keys")));
-        assert!(standalone.contains(&RouteSpec::post("/v1/organizations/service_accounts")));
-        assert!(standalone.contains(&RouteSpec::get("/v1/organizations/federation_issuers")));
-        assert!(standalone.contains(&RouteSpec::get("/v1/organizations/federation_rules")));
-        assert_eq!(
-            standalone
-                .iter()
-                .filter(|r| r.path.starts_with("/v1/organizations"))
-                .count(),
-            ORG_ADMIN_ROUTES.len()
-        );
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header::CONTENT_TYPE};
+        use tower::ServiceExt;
 
-        assert!(
-            embedded
-                .routes()
-                .iter()
-                .all(|r| !r.path.starts_with("/v1/organizations")),
-            "embedded must not mount the org-admin surface over HTTP"
+        let store = Arc::new(
+            crate::sqlite_in_memory_store("assembly_route_parity").expect("migrated sqlite store"),
         );
+        let auth: crate::SharedAuthApi = Arc::new(tokio::sync::Mutex::new(AuthApi::new()));
+        let capability_tokens = auth.lock().await.token_authority();
+        let state = Arc::new(Mutex::new(
+            crate::DaemonState::with_policy_store(
+                AuthzApi::new(),
+                crate::AdminAuthPolicy::deny_all(),
+                store.clone(),
+                (*store).clone(),
+                capability_tokens,
+            )
+            .expect("daemon state"),
+        ));
+        let router = crate::daemon_router(state.clone())
+            .merge(crate::readiness_router(store))
+            .merge(crate::signers_router(state.clone()))
+            .merge(crate::projection_router(state.clone()))
+            .merge(crate::scoped_profile_router(state))
+            .merge(crate::jwks_router(auth.clone()))
+            .merge(crate::op_router(
+                auth,
+                "http://127.0.0.1:8080",
+                crate::ProviderLoginRouteOwner::Iam,
+            ));
+
+        for spec in AUTH_ROUTES
+            .iter()
+            .chain(AUTHZ_ROUTES.iter())
+            .chain(OPS_ROUTES.iter())
+        {
+            let concrete_path = spec
+                .path
+                .replace("{provider}", "demo-provider")
+                .replace("{subject}", "demo-subject")
+                .replace("{namespace_id}", "demo-ns");
+            let builder = Request::builder().uri(&concrete_path);
+            let request = match spec.method {
+                HttpMethod::Get => builder.method("GET").body(Body::empty()),
+                HttpMethod::Post => builder
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}")),
+                HttpMethod::Put => builder
+                    .method("PUT")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}")),
+                HttpMethod::Delete => builder.method("DELETE").body(Body::empty()),
+            }
+            .expect("build request");
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("dispatch route");
+            let status = response.status();
+            let has_json_error = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("application/json"));
+            assert_ne!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "wrong HTTP method for {:?} {}",
+                spec.method,
+                spec.path
+            );
+            assert!(
+                status != StatusCode::NOT_FOUND || has_json_error,
+                "unbound canonical route {:?} {} (concrete: {})",
+                spec.method,
+                spec.path,
+                concrete_path
+            );
+        }
     }
 
     #[test]

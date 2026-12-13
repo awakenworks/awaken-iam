@@ -13,6 +13,8 @@
 //!   role is allowed on runtime actions and denied on unrelated namespaces, proving
 //!   the preset integrates correctly with the `PolicySet` evaluation path.
 
+#![allow(deprecated)]
+
 use awaken_iam::{
     AWAKEN_RUNTIME_NAMESPACES, AWAKEN_RUNTIME_ROLE_IDS, AccountId, ActionKey, ActionPattern,
     AuthorizationDecision, AuthorizationRequest, Effect, Grant, GrantId, GrantSubject, OrgId,

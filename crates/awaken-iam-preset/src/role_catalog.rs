@@ -278,6 +278,7 @@ pub fn seed_runtime_roles(repo: &dyn RoleRepository, now: &Timestamp) -> Reposit
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

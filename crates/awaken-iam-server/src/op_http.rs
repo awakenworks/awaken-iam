@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 
 mod client_auth;
 mod login_page;
+mod session_routes;
 #[cfg(test)]
 mod step_up_tests;
 
@@ -99,7 +100,8 @@ pub fn op_router_with_options(
             .route("/v1/auth/callback/{provider}", get(complete_provider_login)),
         ProviderLoginRouteOwner::EmbeddingHost => app,
     };
-    app.with_state(state)
+    app.with_state(state.clone())
+        .merge(session_routes::router(state))
 }
 
 /// Publish the standalone IAM process's access-token trust anchor.

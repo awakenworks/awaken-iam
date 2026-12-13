@@ -5,6 +5,7 @@ use awaken_iam_core::{
     ApiTokenDirectory, ApiTokenMinter, EntitlementEngine, IamError, IssuedApiToken,
     IssuedServiceAccountToken, MintApiToken, OsEntropy, RoleId,
 };
+#[allow(deprecated)]
 use awaken_iam_preset::{seed_named_roles, seed_runtime_roles};
 use awaken_iam_server::{
     AccessTokenAuthority, AuthzApi, LocalSeedSigner, SqliteBackend, sqlite_migrated_store,
@@ -112,7 +113,9 @@ pub fn embed_local(cfg: &HostConfig) -> Result<LocalHandle, EmbedError> {
         sqlite_migrated_store(backend, "iam").map_err(|e| EmbedError::Store(e.to_string()))?;
 
     let now = Timestamp("2026-01-01T00:00:00Z".into());
+    #[allow(deprecated)]
     seed_named_roles(&store, &now).map_err(|e| EmbedError::Seeding(e.to_string()))?;
+    #[allow(deprecated)]
     seed_runtime_roles(&store, &now).map_err(|e| EmbedError::Seeding(e.to_string()))?;
 
     let mut directory = ApiTokenDirectory::new();

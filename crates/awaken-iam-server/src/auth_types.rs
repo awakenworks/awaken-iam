@@ -27,7 +27,7 @@ pub enum AuthFailureReason {
 }
 
 /// Compact provider descriptor returned by `GET /v1/auth/providers`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderSummary {
     /// Stable provider key.
     pub provider_key: IdentityProviderKey,

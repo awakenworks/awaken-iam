@@ -19,13 +19,19 @@
 //!   [`awaken_runtime`] consumer namespace declarations from ADR-0008
 //!   decision 8.
 
+#![deprecated(
+    note = "ADR-0033: product presets are migrating out of neutral awaken-iam to consumer repos"
+)]
+
 mod consumers;
 mod role_catalog;
 
+#[allow(deprecated)]
 pub use consumers::{
     AWAKEN_RUNTIME_NAMESPACES, MANAGED_AGENTS_NAMESPACES, OVERSIGHT_NAMESPACES, awaken_runtime,
     managed_agents, oversight,
 };
+#[allow(deprecated)]
 pub use role_catalog::{
     ANTHROPIC_ROLE_IDS, AWAKEN_RUNTIME_ROLE_IDS, ROLE_NAMESPACES, named_role_catalog,
     runtime_role_catalog, seed_named_roles, seed_runtime_roles,

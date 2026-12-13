@@ -45,6 +45,9 @@
 //! host never mounts this router — it administers the model in-process — so the
 //! seam is exposed over HTTP only by the standalone daemon.
 
+mod credential;
+use credential::DirectoryCredentialAccess;
+pub use credential::{ADMIN_API_KEY_PREFIX, AdminAuthPolicy, AdminCredential};
 mod grants;
 mod groups;
 mod member_labels;
@@ -56,6 +59,8 @@ mod registered_resource;
 mod scoped_decisions;
 mod scoped_profiles;
 mod scoped_service_roles;
+mod signers;
+pub use signers::signers_router;
 mod token_introspection;
 pub use scoped_profiles::scoped_profile_router;
 mod resource_provisioning;
@@ -104,82 +109,12 @@ use sha2::{Digest, Sha256};
 
 use crate::store::ResourceProjectionStore;
 use crate::{
-    AccessTokenAuthority, AdminCredential, AdminError, AuthorizationProfileAdmin, CapabilityCheck,
-    LeaseEpoch, MintCapability, OAuthClientAdminApi, PolicyAdminApi, PolicyStore,
-    ProfileAdminError, mint_capability, verify_capability,
+    AccessTokenAuthority, AdminError, AuthorizationProfileAdmin, CapabilityCheck, LeaseEpoch,
+    MintCapability, OAuthClientAdminApi, PolicyAdminApi, PolicyStore, ProfileAdminError,
+    mint_capability, verify_capability,
 };
 use awaken_iam_contract::GrantEffect;
 use awaken_iam_core::RepositoryError;
-
-/// Who may administer policy over the wire.
-///
-/// AuthN/AuthZ for the admin seam: a presented [`AdminCredential`] is accepted
-/// only when its token is in this allow-list. An empty policy fails closed —
-/// every admin call is rejected — so a daemon started without an admin secret
-/// never silently exposes an unauthenticated control plane.
-#[derive(Debug, Clone, Default)]
-pub struct AdminAuthPolicy {
-    accepted: HashMap<String, DirectoryCredentialAccess>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DirectoryCredentialAccess {
-    Administrator,
-    Product(ProductId),
-}
-
-impl AdminAuthPolicy {
-    /// Accept exactly the given credential tokens (the `x-api-key` admin key or
-    /// `Authorization: Bearer` value). No token means deny-all.
-    pub fn new(tokens: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            accepted: tokens
-                .into_iter()
-                .filter(|token| !token.is_empty())
-                .map(|token| (token, DirectoryCredentialAccess::Administrator))
-                .collect(),
-        }
-    }
-
-    /// Add one credential that may ensure and query only its own product spaces.
-    pub fn with_product_token(mut self, product_id: ProductId, token: impl Into<String>) -> Self {
-        let token = token.into();
-        if !token.is_empty() {
-            self.accepted
-                .insert(token, DirectoryCredentialAccess::Product(product_id));
-        }
-        self
-    }
-
-    /// Resolve a configured product credential through the native matcher.
-    /// An unrestricted administrator is deliberately not a product principal;
-    /// embedded hosts must not infer an arbitrary product from that authority.
-    pub fn authenticated_product(&self, credential: &AdminCredential) -> Option<&ProductId> {
-        match self.access(credential) {
-            Some(DirectoryCredentialAccess::Product(product)) => Some(product),
-            Some(DirectoryCredentialAccess::Administrator) | None => None,
-        }
-    }
-
-    /// A policy that rejects every admin caller (the secure default before an
-    /// admin secret is configured).
-    pub fn deny_all() -> Self {
-        Self::default()
-    }
-
-    fn access(&self, credential: &AdminCredential) -> Option<&DirectoryCredentialAccess> {
-        let token = match credential {
-            AdminCredential::ApiKey(token) | AdminCredential::Bearer(token) => token,
-        };
-        self.accepted.get(token)
-    }
-
-    /// Whether `credential` carries unrestricted administration authority.
-    #[cfg(test)]
-    fn accepts(&self, credential: &AdminCredential) -> bool {
-        self.access(credential) == Some(&DirectoryCredentialAccess::Administrator)
-    }
-}
 
 struct CachedSnapshot {
     fence: crate::Fence,

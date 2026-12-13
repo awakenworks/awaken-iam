@@ -14,6 +14,7 @@
 //! | `POST /v1/authorize/batch` | [`AuthzApi::authorize_batch`] |
 //! | `POST /v1/entitlements/check` | [`AuthzApi::check_entitlement`] |
 //! | `GET /v1/authz/snapshot` | [`AuthzApi::snapshot`] / [`AuthzApi::snapshot_since`] |
+//! | `GET /v1/namespaces/{namespace_id}/signers` | [`AuthzApi::signers`] |
 //! | `POST /v1/tokens/introspect` | [`AuthzApi::introspect_token`] |
 //!
 //! Every served route reads the engines through a shared [`AuthzState`]; the
@@ -29,20 +30,21 @@ use std::sync::{Arc, OnceLock};
 
 use awaken_iam_contract::{
     AuthorizationOutcome, AuthorizationRequest, BatchAuthorizationRequest,
-    BatchAuthorizationResponse, EntitlementCheckResponse, EntitlementRequest,
-    ResourceAuthorizationRequest, Timestamp, TokenIntrospectionRequest, TokenIntrospectionResponse,
+    BatchAuthorizationResponse, EntitlementCheckResponse, EntitlementRequest, NamespaceId,
+    ResourceAuthorizationRequest, SignerSetSnapshot, Timestamp, TokenIntrospectionRequest,
+    TokenIntrospectionResponse,
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 
-use crate::AuthzApi;
+use crate::{AuthzApi, MigrationExecutor, Readiness, SqlConn, SqlStore};
 
 /// Shared, read-only handle to the authorization/entitlement engines every
 /// `/v1` request is dispatched to.
@@ -76,8 +78,54 @@ pub fn authz_router(state: AuthzState) -> Router {
         .route("/v1/authorize/batch", post(authorize_batch))
         .route("/v1/entitlements/check", post(check_entitlement))
         .route("/v1/authz/snapshot", get(snapshot))
+        .route(
+            "/v1/namespaces/{namespace_id}/signers",
+            get(namespace_signers),
+        )
         .route("/v1/tokens/introspect", post(introspect_token))
         .with_state(router_state)
+}
+
+/// Render a [`Readiness`] check as the canonical `/readyz` HTTP response:
+/// `200 OK` `{"status":"ready"}` when ready, or `503 Service Unavailable`
+/// `{"status":"not_ready","reason":...}` otherwise.
+pub fn readiness_response(readiness: &Readiness) -> Response {
+    if readiness.is_ready() {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "reason": readiness.detail().unwrap_or("not ready"),
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Build the operational `GET /readyz` router backed by `store.migrations_applied()`.
+pub fn readiness_router<B>(store: Arc<SqlStore<B>>) -> Router
+where
+    B: SqlConn + MigrationExecutor + 'static,
+{
+    Router::new()
+        .route("/readyz", get(readyz::<B>))
+        .with_state(store)
+}
+
+async fn readyz<B>(State(store): State<Arc<SqlStore<B>>>) -> Response
+where
+    B: SqlConn + MigrationExecutor + 'static,
+{
+    let readiness = tokio::task::spawn_blocking(move || store.readiness())
+        .await
+        .unwrap_or_else(|_| Readiness::not_ready("readiness probe task failed"));
+    readiness_response(&readiness)
 }
 
 /// Serve `router` on an already-bound listener until the process is signalled
@@ -163,6 +211,15 @@ async fn snapshot(
         })
         .clone();
     ([(CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// `GET /v1/namespaces/{namespace_id}/signers` — return the namespace's active
+/// signer set under the current policy version fence.
+async fn namespace_signers(
+    State(state): State<RouterState>,
+    Path(namespace_id): Path<String>,
+) -> Json<SignerSetSnapshot> {
+    Json(state.api.signers(&NamespaceId(namespace_id)))
 }
 
 /// `POST /v1/tokens/introspect` — verify a bearer API token and return its
@@ -558,6 +615,10 @@ mod tests {
             RouteSpec {
                 method: HttpMethod::Get,
                 path: "/v1/authz/snapshot",
+            },
+            RouteSpec {
+                method: HttpMethod::Get,
+                path: "/v1/namespaces/test-ns/signers",
             },
             RouteSpec {
                 method: HttpMethod::Post,

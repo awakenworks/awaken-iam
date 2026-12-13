@@ -217,21 +217,27 @@ impl<Pool: MigrationExecutor> IamStore<Pool> {
     /// ledger, proves the store is reachable. A pending step, a drifted checksum,
     /// or an unreadable ledger all report *not applied* — readiness fails closed.
     pub fn migrations_applied(&self) -> RepositoryResult<bool> {
-        let dialect = self.pool.dialect();
-        for bundle in bundles() {
-            // An unreadable ledger errors here → not ready (fail closed).
-            let applied = self
-                .pool
-                .applied_versions(&self.prefix, bundle.bundle_id())?;
-            // A pending step (non-empty plan) or a drift/unknown-version error
-            // (Err) both mean this node is not fully migrated.
-            match plan_bundle(&bundle, &applied, dialect) {
-                Ok(pending) if pending.is_empty() => {}
-                _ => return Ok(false),
-            }
-        }
-        Ok(true)
+        migrations_applied(&self.pool, &self.prefix)
     }
+}
+
+/// Shared readiness check over any [`MigrationExecutor`] and table prefix.
+pub(crate) fn migrations_applied<Pool: MigrationExecutor>(
+    pool: &Pool,
+    prefix: &str,
+) -> RepositoryResult<bool> {
+    let dialect = pool.dialect();
+    for bundle in bundles() {
+        // An unreadable ledger errors here → not ready (fail closed).
+        let applied = pool.applied_versions(prefix, bundle.bundle_id())?;
+        // A pending step (non-empty plan) or a drift/unknown-version error
+        // (Err) both mean this node is not fully migrated.
+        match plan_bundle(&bundle, &applied, dialect) {
+            Ok(pending) if pending.is_empty() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// In-memory [`MigrationExecutor`] for tests and the local adapter.

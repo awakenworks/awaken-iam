@@ -32,3 +32,4 @@
 | [0030](0030-owner-consent-view-and-exact-group-membership.md) | Owner consent view and exact Group membership reads | Proposed |
 | [0031](0031-tenant-isolated-group-administration.md) | Tenant-isolated Group administration | Proposed |
 | [0032](0032-tenant-login-policy-local-password-and-im-providers.md) | Tenant login policy, local password authentication, native enterprise IM providers, and self scoped-role projection | Proposed |
+| [0033](0033-neutral-iam-boundary-and-preset-retirement.md) | Neutral IAM boundary, dead-island retirement, and preset deprecation | Proposed |

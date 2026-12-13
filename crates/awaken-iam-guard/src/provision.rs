@@ -23,6 +23,7 @@
 
 use awaken_iam_contract::Timestamp;
 use awaken_iam_core::{RepositoryError, RoleRepository};
+#[allow(deprecated)]
 use awaken_iam_preset::{seed_named_roles, seed_runtime_roles};
 
 /// Error returned by [`provision`].
@@ -55,6 +56,7 @@ impl From<RepositoryError> for ProvisionError {
 /// - `store`: any [`RoleRepository`] implementation (e.g. `SqlStore<SqliteBackend>`,
 ///   `SqlStore<PostgresBackend>`, `InMemoryStore`).
 /// - `now`: the timestamp stamped on newly seeded roles.
+#[allow(deprecated)]
 pub fn provision(store: &dyn RoleRepository, now: &Timestamp) -> Result<(), ProvisionError> {
     seed_named_roles(store, now)?;
     seed_runtime_roles(store, now)?;

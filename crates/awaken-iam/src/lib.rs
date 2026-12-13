@@ -51,14 +51,14 @@ pub use awaken_iam_core::{
     Plan, PlanId, PlanTier, PolicySet, Quota, RateLimit, RateWindow, RegisteredClient,
     RepositoryError, RepositoryResult, ResourceEdge, ResourceModel, ResourceTypeDef, RoleBinding,
     RoleDef, RoleId, ScopedDecision, ScopedDecisionReason, ScopedDenyRule, ScopedGrant,
-    ScopedGrantError, SecretEnvelopeCipher, SessionDirectory, SessionMinter, ShadowAuthorizer,
-    ShadowOutcome, ShadowReport, TenantIdpConnection, TenantIdpConnectionRepository,
-    TokenRedemption, TrustError, WeComAppTokenSource, WeComProvider, WeComSecrets,
-    action_namespace, apply_resource_provision, build_discovery_response, evaluate_login_policy,
-    evaluate_scoped_access, hash_local_password, hash_session_token, issue_scoped_grant,
-    seed_roles, session_satisfies_org_policy, tenant_provider_key,
+    ScopedGrantError, SecretEnvelopeCipher, SessionDirectory, SessionMinter, TenantIdpConnection,
+    TenantIdpConnectionRepository, TokenRedemption, TrustError, WeComAppTokenSource, WeComProvider,
+    WeComSecrets, action_namespace, apply_resource_provision, build_discovery_response,
+    evaluate_login_policy, evaluate_scoped_access, hash_local_password, hash_session_token,
+    issue_scoped_grant, seed_roles, session_satisfies_org_policy, tenant_provider_key,
     validate_organization_login_policy, verify_local_password_or_dummy,
 };
+#[allow(deprecated)]
 pub use awaken_iam_preset::{
     ANTHROPIC_ROLE_IDS, AWAKEN_RUNTIME_NAMESPACES, AWAKEN_RUNTIME_ROLE_IDS,
     MANAGED_AGENTS_NAMESPACES, OVERSIGHT_NAMESPACES, ROLE_NAMESPACES, awaken_runtime,

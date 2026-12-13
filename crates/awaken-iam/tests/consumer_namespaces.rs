@@ -16,6 +16,8 @@
 //!   and `RequireApproval` for an `oversight.*` action under one evaluation, with
 //!   no second config.
 
+#![allow(deprecated)]
+
 use awaken_iam::{
     AccountId, ActionKey, ActionPattern, AuthorizationDecision, AuthorizationRequest,
     ConsumerNamespaces, Effect, Grant, GrantId, GrantSubject, OrgId, PolicySet, PrincipalRef,

@@ -22,6 +22,7 @@ Shared instructions for AI agents working in this repository.
 - **G3 — Client/server boundary.** `awaken-iam-client` may depend on contract types, but not on server implementation. _Enforcer:_ `xtask guardrail-lints`.
 - **G4 — No product runtime ownership.** IAM crates must not depend on product runtime crates (`oversight-*`, `awaken-next-*`, `oversight-pack-hub-*`) unless an explicit future ADR introduces a contract-only dependency. _Enforcer:_ `xtask guardrail-lints`.
 - **G5 — No secrets in source.** No API keys, tokens, or passwords in tracked files. _Enforcer:_ `scripts/ci/check_secrets.py`.
+- **G6 — Neutrality and org privacy-table coverage (ADR-0033).** Neutral production crates (`awaken-iam-contract`, `awaken-iam-core`, `awaken-iam-server`, `awaken-iam-client`) must not hardcode product namespace/business tokens; `awaken-iam-preset` is frozen to its legacy files; every `org_id`-scoped table in `store/bundles.rs` must be covered by `store/sql/privacy.rs` or explicitly allowlisted. _Enforcer:_ `xtask guardrail-lints`.
 
 ## Documentation ownership
 

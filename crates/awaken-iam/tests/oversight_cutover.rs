@@ -1,13 +1,13 @@
 //! Oversight reuses the IAM authorization plane — ResourceModel registration and
-//! the Strangler-Fig shadow cutover (ADR-0004 #1 and #5).
+//! authorization parity verification (ADR-0004 #1).
 //!
 //! Where `consumer_integration.rs` pins the *historical* baseline (Oversight
 //! delegating authN only and keeping its own engine), these tests pin the
 //! migration the ADR mandates: Oversight stops carrying its own authorization
 //! engine and reuses IAM's full capability.
 //!
-//! Two pieces make that possible, both proven here against the **real** engines
-//! through the public `awaken-iam` facade:
+//! Proven here against the **real** engines through the public `awaken-iam`
+//! facade:
 //!
 //! - **ResourceModel registration (ADR-0004 #1).** Oversight teaches IAM its
 //!   resource types (`issue`, `run`, `thread`, `team`), their action catalogs,
@@ -18,18 +18,11 @@
 //!   (`User`/`Agent`/`ProcessAgent`/`System`/`Team`) resolves down to the shared
 //!   shapes (`Account`/`Service`/`Group`) at the call boundary, per the
 //!   `consumer-integration` mapping table.
-//!
-//! - **Strangler shadow cutover (ADR-0004 #5).** The enforcement point runs
-//!   Oversight's incumbent engine and IAM in shadow through [`ShadowAuthorizer`].
-//!   The incumbent stays authoritative while the IAM candidate is compared but
-//!   never enforced. Divergence is burned down to measured parity, then the flag
-//!   flips and IAM alone decides — at which point the in-repo engine can be
-//!   deleted.
 
 use awaken_iam::{
     AccountId, ActionKey, ActionPattern, AuthorizationDecision, AuthorizationRequest, Effect,
     Grant, GrantId, GrantSubject, IamCore, PrincipalRef, ProjectId, ResourceId, ResourceModel,
-    ResourceType, ResourceTypeDef, RoleBinding, RoleId, ScopeRef, ShadowAuthorizer, WorkspaceId,
+    ResourceType, ResourceTypeDef, RoleBinding, RoleId, ScopeRef, WorkspaceId,
 };
 
 // --- Oversight's product-local vocabulary ---------------------------------
@@ -599,92 +592,41 @@ fn the_actor_taxonomy_resolves_down_to_shared_principals() {
     );
 }
 
-/// ADR-0004 #5: the Strangler cutover. With the `run -> issue` edges missing, IAM
-/// diverges from the incumbent on every run request; the harness keeps enforcing
-/// the incumbent and logs the disagreements, so parity is *not* yet reached. The
-/// incumbent stays authoritative throughout — shadowing changes no outcome.
+/// Missing `run -> issue` parent edges cause IAM to deny run requests that the
+/// incumbent allows; once the full resource model is registered, IAM reaches
+/// exact parity with the incumbent over the full request battery.
 #[test]
-fn shadow_run_catches_divergence_before_parity() {
+fn resource_model_parity_requires_complete_edges_and_matches_incumbent() {
     let incumbent = oversight_incumbent();
-    let iam = oversight_iam(false); // run edges deliberately absent
+    let incomplete_iam = oversight_iam(false); // run edges deliberately absent
 
-    let mut shadow = ShadowAuthorizer::new(
-        |request: &AuthorizationRequest| incumbent.decide(request),
-        iam,
-    );
-    for request in request_battery() {
-        let outcome = shadow.run(&request);
-        // The enforced decision is always the incumbent's, never the candidate's.
-        assert_eq!(outcome.authoritative, incumbent.decide(&request));
-    }
-
-    let report = shadow.report();
-    assert_eq!(report.observations, 10);
-    // Requests 2, 3, and 10 touch run:7, which IAM cannot resolve without the
-    // edge: it denies where the incumbent allows.
-    assert_eq!(report.divergences, 3);
-    assert!(
-        !report.at_parity(10),
-        "parity must not be declared while diverging"
-    );
-
-    // The logged samples carry the exact requests for reconciliation.
-    let diverged_actions: Vec<&str> = shadow
-        .divergences()
-        .map(|divergence| divergence.request.action.0.as_str())
+    let battery = request_battery();
+    let diverged_actions: Vec<&str> = battery
+        .iter()
+        .filter(|request| incomplete_iam.authorize(request) != incumbent.decide(request))
+        .map(|request| request.action.0.as_str())
         .collect();
+    assert_eq!(diverged_actions.len(), 3);
     assert!(diverged_actions.contains(&"run.cancel"));
     assert!(diverged_actions.contains(&"run.start"));
-}
 
-/// ADR-0004 #5: once the resource model is complete the candidate reaches
-/// measured parity over the full battery, and the flag may flip. After cutover
-/// IAM alone decides, and its decisions match what the incumbent produced — so
-/// the in-repo engine can be retired.
-#[test]
-fn shadow_reaches_parity_then_cuts_over_to_iam() {
-    let incumbent = oversight_incumbent();
-    let iam = oversight_iam(true); // model now complete
-
-    let mut shadow = ShadowAuthorizer::new(
-        |request: &AuthorizationRequest| incumbent.decide(request),
-        iam,
-    );
-    for request in request_battery() {
-        let outcome = shadow.run(&request);
-        assert!(!outcome.diverged, "no request may diverge at parity");
-    }
-
-    let report = shadow.report();
-    assert_eq!(report.observations, 10);
-    assert_eq!(report.divergences, 0);
-    assert_eq!(report.divergence_rate(), 0.0);
-    assert!(
-        report.at_parity(10),
-        "zero divergence over the window is parity"
-    );
-
-    // Cut over: IAM is now authoritative on its own, and every battery decision
-    // matches the incumbent it replaced.
-    let iam_after = oversight_iam(true);
+    let complete_iam = oversight_iam(true);
     for request in request_battery() {
         assert_eq!(
-            iam_after.authorize(&request),
+            complete_iam.authorize(&request),
             incumbent.decide(&request),
             "post-cutover IAM decision must match the retired incumbent for {:?}",
             request.action,
         );
     }
 
-    // Spot-check the post-cutover outcomes are the intended policy, not merely
-    // mutual agreement on deny.
     assert_eq!(
-        iam_after.authorize(&request_battery()[7]),
+        complete_iam.authorize(&request_battery()[7]),
         AuthorizationDecision::Allow,
         "system automation advances issues after cutover",
     );
     assert_eq!(
-        iam_after.authorize(&request_battery()[3]),
+        complete_iam.authorize(&request_battery()[3]),
         AuthorizationDecision::Deny,
         "the CI agent still cannot close an issue after cutover",
     );

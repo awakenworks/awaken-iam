@@ -51,6 +51,7 @@ pub fn awaken_runtime() -> ConsumerNamespaces {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use awaken_iam_contract::{ActionKey, ResourceType};

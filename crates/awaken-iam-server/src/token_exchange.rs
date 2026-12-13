@@ -43,6 +43,7 @@
 
 use awaken_iam_contract::{Jwks, PrincipalRef, ScopeRef, WorkspaceId};
 use awaken_iam_core::{RoleBinding, RoleId};
+#[allow(deprecated)]
 use awaken_iam_preset::ANTHROPIC_ROLE_IDS;
 use serde::Deserialize;
 
@@ -70,6 +71,7 @@ pub fn workspace_role_for_scope(scope: &str) -> Option<RoleId> {
         return None;
     }
     let role_id = format!("workspace_{suffix}");
+    #[allow(deprecated)]
     ANTHROPIC_ROLE_IDS
         .iter()
         .find(|known| **known == role_id)

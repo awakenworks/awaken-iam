@@ -1,15 +1,12 @@
 //! The standalone `iam-daemon` process.
 //!
-//! Assembles IAM in [`Deployment::Standalone`](awaken_iam_server::Deployment),
-//! runs the `iam.*` migration bundles against the daemon's own pool, then binds
-//! the canonical `/v1` authorization protocol to an axum/hyper server (see
+//! Opens and migrates the configured PostgreSQL or SQLite store once under the
+//! `iam` table prefix, mounts operational `/healthz` and `/readyz` probes, and
+//! binds the canonical `/v1` authentication, authorization, and administration
+//! routes to an axum/hyper server (see
 //! [deployment](../../../../docs/design/deployment.md)). Remote consumers reach
 //! it through the remote
 //! [`IamClient`](awaken_iam_client::RemoteIamClient).
-//!
-//! The MVP daemon runs over the in-process migration executor — the only
-//! [`MigrationExecutor`](awaken_iam_server::MigrationExecutor) shipped today; a
-//! Postgres-backed pool slots in here unchanged once its adapter lands.
 //!
 //! Configuration is environment-driven:
 //!
@@ -56,18 +53,20 @@ use std::sync::{Arc, Mutex};
 use awaken_iam_contract::{IdentityProviderKey, ProductId};
 use awaken_iam_core::{
     AccessTokenRevocationRepository, AccountIdentityRepository, AccountRepository, AuditSink,
-    AuthCodeRepository, EntropySource, ExternalIdentityRepository, LocalPasswordRepository,
-    LoginFlowRepository, OAuthClientRepository, OrganizationLoginPolicyRepository, OsEntropy,
-    RefreshTokenRepository, SecretEnvelopeCipher, SessionRepository,
+    AuthCodeRepository, EntitlementEngine, EntropySource, ExternalIdentityRepository,
+    LocalPasswordRepository, LoginFlowRepository, OAuthClientRepository,
+    OrganizationLoginPolicyRepository, OsEntropy, RefreshTokenRepository, SecretEnvelopeCipher,
+    SessionRepository,
 };
 use awaken_iam_server::{
     AdminAuthPolicy, Aes256GcmEnvelopeCipher, AuthApi, AuthzApi, DEFAULT_PROFILE_BODY_LIMIT,
-    DaemonState, IamDaemon, OpRouterOptions, RecordingExecutor, ReqwestHttpTransport,
+    DaemonState, MigrationExecutor, OpRouterOptions, ReqwestHttpTransport,
     ReqwestWechatMiniProgramExchange, SessionCookieConfig, SharedAuthApi, SqlConn, SqlStore,
     SqliteBackend, TenantAuthConfig, TenantIdpResolver, WechatMiniProgramRegistration,
     daemon_router, http, jwks_router, me_router, op_router_with_options, postgres_migrated_store,
-    principal_access_router, projection_router, scoped_profile_router, sqlite_migrated_store,
-    tenant_auth_router, validate_login_ui_url, wechat_mini_program_router,
+    principal_access_router, projection_router, readiness_router, scoped_profile_router,
+    signers_router, sqlite_migrated_store, tenant_auth_router, validate_login_ui_url,
+    wechat_mini_program_router,
 };
 use serde::Deserialize;
 
@@ -93,10 +92,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = std::env::var("IAM_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
 
-    // Assemble standalone and migrate before binding the socket, so the process
-    // fails fast on a drifted ledger instead of serving a half-migrated schema.
-    let daemon = IamDaemon::start(RecordingExecutor::new())?;
-    let (mut auth, authz) = daemon.into_assembly().into_auth_and_authz();
+    let mut auth = AuthApi::new();
+    let authz = AuthzApi::with_entitlements(EntitlementEngine::unlicensed());
     let issuer = std::env::var("IAM_ISSUER").unwrap_or_else(|_| format!("http://{bind_addr}"));
     auth = auth.with_issuer(issuer.clone());
     if issuer.starts_with("http://127.0.0.1:") || issuer.starts_with("http://localhost:") {
@@ -137,7 +134,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-async fn serve<B: SqlConn + Clone + 'static>(
+async fn serve<B: SqlConn + MigrationExecutor + Clone + 'static>(
     mut auth: AuthApi,
     authz: AuthzApi,
     profile_store: Arc<SqlStore<B>>,
@@ -290,6 +287,8 @@ async fn serve<B: SqlConn + Clone + 'static>(
         enable_discovery_ui: true,
     };
     let router = daemon_router(state.clone())
+        .merge(readiness_router(profile_store.clone()))
+        .merge(signers_router(state.clone()))
         .merge(awaken_iam_server::personal_delegation_router(
             auth.clone(),
             state.clone(),

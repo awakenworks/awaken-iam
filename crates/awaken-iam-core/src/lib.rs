@@ -33,7 +33,6 @@ mod resource_model;
 mod scope_path;
 mod scoped_grant;
 mod session;
-mod shadow;
 pub mod smoke;
 mod trust;
 mod wecom;
@@ -143,7 +142,6 @@ pub use session::{
     EstablishSession, IssuedSession, SessionMinter, canonical_unix_seconds, hash_session_token,
     session_authentication, session_authentication_with_local_password,
 };
-pub use shadow::{DecisionSource, Divergence, ShadowAuthorizer, ShadowOutcome, ShadowReport};
 pub use trust::{NamespaceGrant, NamespaceTrustDirectory, TrustError};
 pub use wecom::{
     DEFAULT_WECOM_AUTHORIZE_ENDPOINT, DEFAULT_WECOM_GETTOKEN_ENDPOINT,

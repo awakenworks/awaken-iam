@@ -61,7 +61,6 @@ impl<T> BoundedLog<T> {
 mod access_token;
 mod admin_api;
 mod admin_http;
-mod anthropic_admin;
 mod approval_discharge;
 mod assembly;
 mod auth_api;
@@ -122,17 +121,9 @@ pub use admin_api::{
     PrincipalAccessStore, STALE_GROUP_REVISION, StoredGroup, TEAM_ACCESS_REPLACED,
 };
 pub use admin_http::{
-    AdminAuthPolicy, DEFAULT_PROFILE_BODY_LIMIT, DaemonState, SharedDaemonState, daemon_router,
-    organization_member_labels_router, principal_access_router, projection_router,
-    scoped_profile_router,
-};
-pub use anthropic_admin::{
-    ADMIN_API_KEY_PREFIX, AdminApiError, AdminCredential, AnthropicAdminApi, ApiKey, ApiResult,
-    DEFAULT_PAGE_LIMIT, FEDERATION_ISSUER_ID_PREFIX, FEDERATION_RULE_ID_PREFIX, FederationIssuer,
-    FederationRule, ListParams, MAX_PAGE_LIMIT, Member, ORG_ADMIN_ACTION, ObjectKind, OrgRole,
-    Page, SERVICE_ACCOUNT_ID_PREFIX, ServiceAccount, WORKSPACE_ID_PREFIX, WorkspaceMember,
-    WorkspaceRole, admin_authorization_request, project_federation_issuers,
-    project_federation_rules,
+    ADMIN_API_KEY_PREFIX, AdminAuthPolicy, AdminCredential, DEFAULT_PROFILE_BODY_LIMIT,
+    DaemonState, SharedDaemonState, daemon_router, organization_member_labels_router,
+    principal_access_router, projection_router, scoped_profile_router, signers_router,
 };
 pub use approval_discharge::{
     ApprovalDischargeService, DischargeError, DischargeOutcome, DischargeRequest,
@@ -157,6 +148,7 @@ pub use capability_token::{
     MintCapability, attenuate, mint_capability, verify_capability,
 };
 pub use directory_api::{DirectoryApi, DirectoryCommandContext};
+pub use http::{readiness_response, readiness_router};
 pub use license::{
     ENV_LICENSE_CUSTOMER_ID, ENV_LICENSE_DEPLOYMENT_ID, ENV_LICENSE_FILE, ENV_LICENSE_INLINE,
     ENV_LICENSE_JWKS, ENV_LICENSE_JWKS_FILE, LicenseConfig, LicenseFloorStore, LicenseLoadError,
@@ -327,6 +319,3 @@ mod tests {
         );
     }
 }
-
-/// Organization federation contracts and commands; provider custody stays external.
-pub mod organization_login;

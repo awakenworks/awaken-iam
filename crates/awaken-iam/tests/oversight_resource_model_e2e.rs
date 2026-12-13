@@ -21,6 +21,8 @@
 //! product-agnostic; the consumer teaches IAM its vocabulary through
 //! `AuthzApi::register_resource_model` and its own grant/role setup.
 
+#![allow(deprecated)]
+
 use std::sync::Mutex;
 
 use awaken_iam::{
