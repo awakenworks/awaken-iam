@@ -419,6 +419,7 @@ async fn local_password_brute_force_lockout_and_refresh_revocation_e2e() {
                 .method("POST")
                 .uri("/v1/auth/local-password/change")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, ISSUER)
                 .header(header::COOKIE, &session_cookie)
                 .body(Body::from(
                     serde_json::json!({

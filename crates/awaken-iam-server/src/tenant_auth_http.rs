@@ -2,7 +2,7 @@
 //! built-in Argon2id local password authentication, dynamic tenant IdP
 //! connections, and client login policy updates (ADR-0032).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -14,13 +14,14 @@ use awaken_iam_contract::{
     ScopeRef, UpdateOrganizationLoginPolicy, UpdateTenantIdpConnection, VerifiedDomain,
 };
 use awaken_iam_core::{
-    AccountRepository, AuditEvent, AuditSink, ExternalIdentityRepository, LocalPasswordCredential,
-    LocalPasswordPolicy, LocalPasswordRepository, LoginPolicyError, OAuthClientRepository,
-    OrganizationLoginPolicyRepository, RepositoryError, RoleBindingRepository,
-    SecretEnvelopeCipher, TenantIdpConnection, TenantIdpConnectionRepository,
-    build_discovery_response, evaluate_login_policy, extract_email_domain, hash_local_password,
-    normalize_domain, normalize_login_identifier, tenant_provider_key,
-    validate_organization_login_policy, verify_local_password_or_dummy,
+    AccountRepository, AuditEvent, AuditSink, ExternalIdentityRepository, GrantRepository,
+    GrantSubject, GroupId, GroupRepository, LocalPasswordCredential, LocalPasswordPolicy,
+    LocalPasswordRepository, LoginPolicyError, OAuthClientRepository, OrgRepository,
+    OrganizationLoginPolicyRepository, RepositoryError, ResourceModelRepository,
+    RoleBindingRepository, ScopeGraph, SecretEnvelopeCipher, TenantIdpConnection,
+    TenantIdpConnectionRepository, build_discovery_response, evaluate_login_policy,
+    extract_email_domain, hash_local_password, normalize_domain, normalize_login_identifier,
+    tenant_provider_key, validate_organization_login_policy, verify_local_password_or_dummy,
 };
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -221,6 +222,216 @@ fn rate_limited_response(retry_after_secs: u64, message: &'static str) -> Respon
         })),
     )
         .into_response()
+}
+
+fn csrf_origin_mismatch_response(message: &'static str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(serde_json::json!({
+            "error": "csrf_origin_mismatch",
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+fn parse_web_origin(raw: &str) -> Option<url::Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.origin() {
+        origin @ url::Origin::Tuple(..) => Some(origin),
+        url::Origin::Opaque(_) => None,
+    }
+}
+
+fn parse_strict_origin_header(raw: &str) -> Option<url::Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (_, rest) = trimmed.split_once("://")?;
+    if rest.contains('/') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    match parsed.origin() {
+        origin @ url::Origin::Tuple(..) => Some(origin),
+        url::Origin::Opaque(_) => None,
+    }
+}
+
+/// Fail-closed same-origin CSRF guard for cookie-authenticated mutations.
+///
+/// Rules:
+/// - If `Sec-Fetch-Site` is present, every value must be `same-origin`.
+/// - If `Origin` is present, it must exact-match the issuer origin (rejecting
+///   `null`, malformed origins, and multiple `Origin` headers).
+/// - Else if `Referer` is present, its origin must exact-match the issuer origin.
+/// - Otherwise reject with `403 {"error":"csrf_origin_mismatch","message":"..."}`.
+#[allow(clippy::result_large_err)]
+fn verify_same_origin_cookie_mutation(headers: &HeaderMap, issuer: &str) -> Result<(), Response> {
+    for value in headers.get_all("sec-fetch-site") {
+        let Ok(raw) = value.to_str() else {
+            return Err(csrf_origin_mismatch_response(
+                "invalid Sec-Fetch-Site header for cookie-authenticated mutation",
+            ));
+        };
+        if !raw.trim().eq_ignore_ascii_case("same-origin") {
+            return Err(csrf_origin_mismatch_response(
+                "cross-site Sec-Fetch-Site rejected for cookie-authenticated mutation",
+            ));
+        }
+    }
+
+    let Some(issuer_origin) = parse_web_origin(issuer) else {
+        return Err(csrf_origin_mismatch_response(
+            "issuer origin is unavailable for same-origin verification",
+        ));
+    };
+
+    let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
+    if !origins.is_empty() {
+        if origins.len() > 1 {
+            return Err(csrf_origin_mismatch_response(
+                "multiple Origin headers rejected for cookie-authenticated mutation",
+            ));
+        }
+        let Some(origin) = origins[0]
+            .to_str()
+            .ok()
+            .and_then(parse_strict_origin_header)
+        else {
+            return Err(csrf_origin_mismatch_response(
+                "invalid Origin header for cookie-authenticated mutation",
+            ));
+        };
+        if origin != issuer_origin {
+            return Err(csrf_origin_mismatch_response(
+                "Origin does not match IAM issuer origin",
+            ));
+        }
+        return Ok(());
+    }
+
+    let referers: Vec<&HeaderValue> = headers.get_all(header::REFERER).iter().collect();
+    if !referers.is_empty() {
+        if referers.len() > 1 {
+            return Err(csrf_origin_mismatch_response(
+                "multiple Referer headers rejected for cookie-authenticated mutation",
+            ));
+        }
+        let Some(referer_origin) = referers[0].to_str().ok().and_then(parse_web_origin) else {
+            return Err(csrf_origin_mismatch_response(
+                "invalid Referer header for cookie-authenticated mutation",
+            ));
+        };
+        if referer_origin != issuer_origin {
+            return Err(csrf_origin_mismatch_response(
+                "Referer origin does not match IAM issuer origin",
+            ));
+        }
+        return Ok(());
+    }
+
+    Err(csrf_origin_mismatch_response(
+        "same-origin Origin or Referer header is required for cookie-authenticated mutation",
+    ))
+}
+
+/// Resolve every `AccountId` associated with `org_id` across direct role
+/// bindings, grants (direct or via group), group ownership, workspace/resource
+/// descendants in the `ScopeGraph`, and org ownership.
+fn collect_org_associated_accounts<S>(
+    daemon: &SharedDaemonState<S>,
+    store: &S,
+    org_id: &OrgId,
+) -> Result<Vec<AccountId>, RepositoryError>
+where
+    S: PolicyStore,
+{
+    let mut scope_graph = ScopeGraph::new();
+    let mut cached_grants = Vec::new();
+    if let Ok(mut guard) = daemon.lock() {
+        let _ = guard.with_fresh_authorization(|authz| {
+            scope_graph = authz.core().policy().scope_graph().clone();
+            cached_grants = authz.core().policy().grants().to_vec();
+            StatusCode::OK.into_response()
+        });
+    }
+    for edge in ResourceModelRepository::list_workspace_orgs(store)? {
+        scope_graph.assign_workspace(edge.workspace_id, edge.org_id);
+    }
+    for edge in ResourceModelRepository::list_edges(store)? {
+        scope_graph.assign_resource_parent(edge.resource_type, edge.resource_id, edge.parent);
+    }
+
+    let org_scope = ScopeRef::Org {
+        org_id: org_id.clone(),
+    };
+    let mut account_ids = BTreeSet::new();
+
+    if let Some(org) = OrgRepository::get(store, org_id)?
+        && let PrincipalRef::Account { account_id } = org.owner
+    {
+        account_ids.insert(account_id.0);
+    }
+
+    let mut group_accounts: HashMap<GroupId, Vec<String>> = HashMap::new();
+    for group in GroupRepository::list(store)? {
+        let member_accounts: Vec<String> = group
+            .members
+            .into_iter()
+            .filter_map(|member| match member {
+                PrincipalRef::Account { account_id } => Some(account_id.0),
+                _ => None,
+            })
+            .collect();
+        if group.org == *org_id {
+            account_ids.extend(member_accounts.iter().cloned());
+        }
+        group_accounts.insert(group.id, member_accounts);
+    }
+
+    for binding in RoleBindingRepository::list(store)? {
+        if scope_graph.covers(&org_scope, &binding.scope)
+            && let PrincipalRef::Account { account_id } = binding.principal
+        {
+            account_ids.insert(account_id.0);
+        }
+    }
+
+    for grant in GrantRepository::list(store)?
+        .into_iter()
+        .chain(cached_grants)
+    {
+        if !scope_graph.covers(&org_scope, &grant.scope) {
+            continue;
+        }
+        match grant.subject {
+            GrantSubject::Principal(PrincipalRef::Account { account_id }) => {
+                account_ids.insert(account_id.0);
+            }
+            GrantSubject::Group(group_id) => {
+                if let Some(members) = group_accounts.get(&group_id) {
+                    account_ids.extend(members.iter().cloned());
+                }
+            }
+            GrantSubject::Principal(_) | GrantSubject::Role(_) => {}
+        }
+    }
+
+    Ok(account_ids.into_iter().map(AccountId).collect())
 }
 
 #[allow(clippy::result_large_err)]
@@ -522,6 +733,9 @@ async fn local_password_change<S>(
 where
     S: LocalPasswordRepository + AuditSink,
 {
+    if let Err(resp) = verify_same_origin_cookie_mutation(&headers, &state.config.issuer) {
+        return resp;
+    }
     let cookie_header = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -698,16 +912,38 @@ where
         Err(err) => return repo_error(err),
     };
 
+    let mut revoked_password_refresh_tokens = 0usize;
+    if saved.enforce_sso || !saved.allow_local_password {
+        let affected_accounts =
+            match collect_org_associated_accounts(&state.daemon, state.store.as_ref(), &org) {
+                Ok(accounts) => accounts,
+                Err(err) => return repo_error(err),
+            };
+        if !affected_accounts.is_empty() {
+            let mut auth = state.auth.lock().await;
+            for account_id in &affected_accounts {
+                revoked_password_refresh_tokens +=
+                    auth.revoke_password_refresh_tokens_for_account(account_id, &now_ts);
+            }
+        }
+    }
+
+    let mut detail = format!(
+        "org={} version={} enforce_sso={} allow_local_password={}",
+        org.0, saved.version, saved.enforce_sso, saved.allow_local_password
+    );
+    if revoked_password_refresh_tokens > 0 {
+        detail.push_str(&format!(
+            " revoked_password_refresh_tokens={revoked_password_refresh_tokens}"
+        ));
+    }
     let _ = AuditSink::record(
         state.store.as_ref(),
         AuditEvent {
             at: now_ts,
             actor: None,
             action: "org_login_policy.updated".into(),
-            detail: format!(
-                "org={} version={} enforce_sso={} allow_local_password={}",
-                org.0, saved.version, saved.enforce_sso, saved.allow_local_password
-            ),
+            detail,
         },
     );
 
@@ -1619,6 +1855,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/auth/local-password/change")
                     .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, ISSUER)
                     .header(header::COOKIE, &cookie)
                     .body(Body::from(
                         serde_json::json!({

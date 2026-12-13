@@ -41,6 +41,9 @@
 //! - `IAM_TRUST_FORWARDED_FOR` — set to `1`/`true`/`yes` only when deployed
 //!   behind a trusted reverse proxy that overwrites `X-Forwarded-For` (default
 //!   `false`).
+//! - `IAM_TOKEN_GC_INTERVAL_SECS` — periodic interval in seconds for pruning
+//!   expired refresh tokens and access-token revocations from the active store
+//!   (default `3600` = 1 hour; `0` disables the background GC task).
 //! - `IAM_WORKER_THREADS` — Tokio runtime worker thread count (default: host
 //!   parallelism clamped to `2..=8`, preventing excessive per-thread allocator
 //!   arenas on high-core hosts).
@@ -72,6 +75,7 @@ use serde::Deserialize;
 
 const MIN_DEFAULT_WORKER_THREADS: usize = 2;
 const MAX_DEFAULT_WORKER_THREADS: usize = 8;
+const DEFAULT_TOKEN_GC_INTERVAL_SECS: u64 = 3_600;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let available = std::thread::available_parallelism()
@@ -271,6 +275,9 @@ async fn serve<B: SqlConn + MigrationExecutor + Clone + 'static>(
         false,
     )
     .map_err(std::io::Error::other)?;
+    let token_gc_interval =
+        token_gc_interval_secs(std::env::var("IAM_TOKEN_GC_INTERVAL_SECS").ok().as_deref())
+            .map_err(std::io::Error::other)?;
     let mut tenant_auth_config = TenantAuthConfig::new(issuer.clone());
     tenant_auth_config.platform_allow_local_password = platform_allow_local_password;
     tenant_auth_config.rate_limit_per_minute = rate_limit_per_min;
@@ -322,15 +329,78 @@ async fn serve<B: SqlConn + MigrationExecutor + Clone + 'static>(
             op_options,
         ))
         .merge(wechat_mini_program_router(
-            auth,
+            auth.clone(),
             issuer,
             wechat_registrations,
         ));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let gc_task = spawn_expired_token_gc_task(auth, token_gc_interval);
     eprintln!("iam-daemon: serving /v1 (incl. /v1/admin/*) on http://{bind_addr}");
-    http::serve(listener, router).await?;
+    let serve_result = http::serve(listener, router).await;
+    if let Some(handle) = gc_task {
+        handle.abort();
+    }
+    serve_result?;
     Ok(())
+}
+
+/// Spawn the lightweight background expired-token GC loop when
+/// `interval_secs > 0`. Skips the immediate tick at `t = 0` so startup stays
+/// fast and never holds the `AuthApi` lock longer than a single prune call.
+fn spawn_expired_token_gc_task(
+    auth: SharedAuthApi,
+    interval_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if interval_secs == 0 {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate tick at t=0; first sweep executes after one full interval.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let (now_ts, now_secs) = current_gc_clock();
+            let (refresh_removed, access_removed) = {
+                let mut guard = auth.lock().await;
+                guard.prune_expired_tokens(&now_ts, now_secs)
+            };
+            if refresh_removed > 0 || access_removed > 0 {
+                eprintln!(
+                    "iam-daemon: token GC pruned refresh_tokens={refresh_removed} access_revocations={access_removed}"
+                );
+            }
+        }
+    }))
+}
+
+fn current_gc_clock() -> (awaken_iam_contract::Timestamp, i64) {
+    let now = time::OffsetDateTime::now_utc();
+    let now_secs = now.unix_timestamp();
+    let formatted = now
+        .replace_nanosecond(0)
+        .ok()
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
+    (awaken_iam_contract::Timestamp(formatted), now_secs)
+}
+
+/// Resolve `IAM_TOKEN_GC_INTERVAL_SECS`; unset or blank keeps the 3600s default,
+/// `0` disables periodic GC, and invalid/negative values fail boot loudly.
+fn token_gc_interval_secs(raw: Option<&str>) -> Result<u64, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(DEFAULT_TOKEN_GC_INTERVAL_SECS),
+        Some(value) => value.parse::<u64>().map_err(|_| {
+            format!(
+                "IAM_TOKEN_GC_INTERVAL_SECS must be a non-negative integer (seconds, 0 disables), got {value:?}"
+            )
+        }),
+    }
 }
 
 /// Resolve `IAM_LOGIN_UI_URL`; unset or blank disables external redirects.
@@ -654,5 +724,28 @@ mod tests {
         );
         assert!(resolve_optional_u32("IAM_AUTH_RATE_LIMIT_BURST", Some("0"), false).is_err());
         assert!(resolve_optional_u32("IAM_AUTH_RATE_LIMIT_PER_MIN", Some("-5"), true).is_err());
+    }
+
+    #[test]
+    fn token_gc_interval_secs_defaults_allows_zero_and_rejects_invalid_values() {
+        // C1 unset/blank -> E1 default 3600s; C2 0 -> E2 disabled (0);
+        // C3 positive integer -> E3 used; C4 negative/text -> E4 boot error naming env var.
+        assert_eq!(
+            token_gc_interval_secs(None),
+            Ok(DEFAULT_TOKEN_GC_INTERVAL_SECS)
+        );
+        assert_eq!(
+            token_gc_interval_secs(Some("   ")),
+            Ok(DEFAULT_TOKEN_GC_INTERVAL_SECS)
+        );
+        assert_eq!(token_gc_interval_secs(Some("0")), Ok(0));
+        assert_eq!(token_gc_interval_secs(Some("900")), Ok(900));
+        for invalid in ["-1", "-3600", "1h", "auto"] {
+            let error = token_gc_interval_secs(Some(invalid)).unwrap_err();
+            assert!(
+                error.contains("IAM_TOKEN_GC_INTERVAL_SECS"),
+                "expected env var name in error: {error}"
+            );
+        }
     }
 }

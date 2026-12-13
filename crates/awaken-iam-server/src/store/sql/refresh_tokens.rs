@@ -375,7 +375,7 @@ impl<B: SqlConn> AccessTokenRevocationRepository for SqlStore<B> {
         self.backend.with_transaction(&mut |tx| {
             let existed = !tx
                 .query(
-                    &format!("SELECT 1 FROM {table} WHERE jti = ?"),
+                    &format!("SELECT jti FROM {table} WHERE jti = ?"),
                     &[p(jti.clone())],
                 )?
                 .is_empty();
@@ -405,7 +405,7 @@ impl<B: SqlConn> AccessTokenRevocationRepository for SqlStore<B> {
 
     fn is_revoked(&self, jti: &str) -> RepositoryResult<bool> {
         let sql = format!(
-            "SELECT 1 FROM {} WHERE jti = ?",
+            "SELECT jti FROM {} WHERE jti = ?",
             self.table("access_token_revocations")
         );
         Ok(!self.backend.query(&sql, &[p(jti)])?.is_empty())
