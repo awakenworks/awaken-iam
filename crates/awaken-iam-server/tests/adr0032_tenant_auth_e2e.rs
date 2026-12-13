@@ -176,6 +176,7 @@ fn harness(label: &str, rate_limit: usize, max_attempts: u32) -> TestHarness {
     let mut cfg = TenantAuthConfig::new(ISSUER);
     cfg.platform_allow_local_password = true;
     cfg.discovery_rate_limit_per_min = rate_limit;
+    cfg.trust_forwarded_for = true;
     cfg.password_policy = LocalPasswordPolicy {
         max_failed_attempts: max_attempts,
         lockout_seconds: 600,

@@ -33,6 +33,17 @@
 //! - `IAM_PROFILE_BODY_LIMIT_BYTES` — largest accepted
 //!   `POST /v1/admin/authz/profiles` body (default 16 MiB, see
 //!   [`DEFAULT_PROFILE_BODY_LIMIT`]); every other route keeps its own limit.
+//! - `IAM_LOGIN_UI_URL` — optional external hosted login UI URL (`https://` or
+//!   loopback `http://127.0.0.1` / `http://localhost`) for unauthenticated
+//!   `/v1/oauth/authorize` and interactive password-rotation redirects.
+//! - `IAM_AUTH_RATE_LIMIT_PER_MIN` — optional per-IP sustained rate limit
+//!   (requests/min, `0` disables) for `/v1/auth/discover` and
+//!   `/v1/auth/local-password/login`.
+//! - `IAM_AUTH_RATE_LIMIT_BURST` — optional per-IP token-bucket burst capacity
+//!   for `/v1/auth/discover` and `/v1/auth/local-password/login`.
+//! - `IAM_TRUST_FORWARDED_FOR` — set to `1`/`true`/`yes` only when deployed
+//!   behind a trusted reverse proxy that overwrites `X-Forwarded-For` (default
+//!   `false`).
 //! - `IAM_WORKER_THREADS` — Tokio runtime worker thread count (default: host
 //!   parallelism clamped to `2..=8`, preventing excessive per-thread allocator
 //!   arenas on high-core hosts).
@@ -51,12 +62,12 @@ use awaken_iam_core::{
 };
 use awaken_iam_server::{
     AdminAuthPolicy, Aes256GcmEnvelopeCipher, AuthApi, AuthzApi, DEFAULT_PROFILE_BODY_LIMIT,
-    DaemonState, IamDaemon, RecordingExecutor, ReqwestHttpTransport,
+    DaemonState, IamDaemon, OpRouterOptions, RecordingExecutor, ReqwestHttpTransport,
     ReqwestWechatMiniProgramExchange, SessionCookieConfig, SharedAuthApi, SqlConn, SqlStore,
     SqliteBackend, TenantAuthConfig, TenantIdpResolver, WechatMiniProgramRegistration,
-    daemon_router, http, jwks_router, me_router, op_router, postgres_migrated_store,
+    daemon_router, http, jwks_router, me_router, op_router_with_options, postgres_migrated_store,
     principal_access_router, projection_router, scoped_profile_router, sqlite_migrated_store,
-    tenant_auth_router, wechat_mini_program_router,
+    tenant_auth_router, validate_login_ui_url, wechat_mini_program_router,
 };
 use serde::Deserialize;
 
@@ -249,8 +260,35 @@ async fn serve<B: SqlConn + Clone + 'static>(
         )?
         .with_profile_body_limit(profile_body_limit),
     ));
+    let login_ui_url = resolve_login_ui_url(std::env::var("IAM_LOGIN_UI_URL").ok().as_deref())
+        .map_err(std::io::Error::other)?;
+    let rate_limit_per_min = resolve_optional_u32(
+        "IAM_AUTH_RATE_LIMIT_PER_MIN",
+        std::env::var("IAM_AUTH_RATE_LIMIT_PER_MIN").ok().as_deref(),
+        true,
+    )
+    .map_err(std::io::Error::other)?;
+    let rate_limit_burst = resolve_optional_u32(
+        "IAM_AUTH_RATE_LIMIT_BURST",
+        std::env::var("IAM_AUTH_RATE_LIMIT_BURST").ok().as_deref(),
+        false,
+    )
+    .map_err(std::io::Error::other)?;
     let mut tenant_auth_config = TenantAuthConfig::new(issuer.clone());
     tenant_auth_config.platform_allow_local_password = platform_allow_local_password;
+    tenant_auth_config.rate_limit_per_minute = rate_limit_per_min;
+    tenant_auth_config.rate_limit_burst = rate_limit_burst;
+    tenant_auth_config.trust_forwarded_for = matches!(
+        std::env::var("IAM_TRUST_FORWARDED_FOR")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
+    let op_options = OpRouterOptions {
+        login_ui_url,
+        enable_discovery_ui: true,
+    };
     let router = daemon_router(state.clone())
         .merge(awaken_iam_server::personal_delegation_router(
             auth.clone(),
@@ -278,10 +316,11 @@ async fn serve<B: SqlConn + Clone + 'static>(
         .merge(scoped_profile_router(state.clone()))
         .merge(projection_router(state))
         .merge(jwks_router(auth.clone()))
-        .merge(op_router(
+        .merge(op_router_with_options(
             auth.clone(),
             issuer.clone(),
             awaken_iam_server::ProviderLoginRouteOwner::Iam,
+            op_options,
         ))
         .merge(wechat_mini_program_router(
             auth,
@@ -293,6 +332,37 @@ async fn serve<B: SqlConn + Clone + 'static>(
     eprintln!("iam-daemon: serving /v1 (incl. /v1/admin/*) on http://{bind_addr}");
     http::serve(listener, router).await?;
     Ok(())
+}
+
+/// Resolve `IAM_LOGIN_UI_URL`; unset or blank disables external redirects.
+fn resolve_login_ui_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => validate_login_ui_url(value).map(Some),
+    }
+}
+
+/// Resolve an optional `u32` environment variable (`IAM_AUTH_RATE_LIMIT_*`).
+fn resolve_optional_u32(
+    name: &str,
+    raw: Option<&str>,
+    allow_zero: bool,
+) -> Result<Option<u32>, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|parsed| allow_zero || *parsed > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                if allow_zero {
+                    format!("{name} must be a non-negative integer, got {value:?}")
+                } else {
+                    format!("{name} must be a positive integer, got {value:?}")
+                }
+            }),
+    }
 }
 
 /// Resolve `IAM_WORKER_THREADS`; unset or blank clamps `available` to `2..=8`.
@@ -555,5 +625,35 @@ mod tests {
         ] {
             assert!(wechat_registrations(Some(invalid)).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn login_ui_url_and_rate_limit_env_parsers_fail_closed_on_invalid_input() {
+        assert_eq!(resolve_login_ui_url(None), Ok(None));
+        assert_eq!(resolve_login_ui_url(Some("  ")), Ok(None));
+        assert_eq!(
+            resolve_login_ui_url(Some("https://login.example.com/auth")),
+            Ok(Some("https://login.example.com/auth".into()))
+        );
+        assert_eq!(
+            resolve_login_ui_url(Some("http://127.0.0.1:3000/signin")),
+            Ok(Some("http://127.0.0.1:3000/signin".into()))
+        );
+        assert!(resolve_login_ui_url(Some("http://login.example.com/auth")).is_err());
+
+        assert_eq!(
+            resolve_optional_u32("IAM_AUTH_RATE_LIMIT_PER_MIN", None, true),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_optional_u32("IAM_AUTH_RATE_LIMIT_PER_MIN", Some("0"), true),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            resolve_optional_u32("IAM_AUTH_RATE_LIMIT_BURST", Some("15"), false),
+            Ok(Some(15))
+        );
+        assert!(resolve_optional_u32("IAM_AUTH_RATE_LIMIT_BURST", Some("0"), false).is_err());
+        assert!(resolve_optional_u32("IAM_AUTH_RATE_LIMIT_PER_MIN", Some("-5"), true).is_err());
     }
 }

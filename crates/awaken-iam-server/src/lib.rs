@@ -92,6 +92,10 @@ pub use personal_delegation::{
     verify_personal_delegation_token,
 };
 pub use personal_delegation_http::personal_delegation_router;
+mod rate_limit;
+pub use rate_limit::{
+    DEFAULT_MAX_RATE_LIMIT_ENTRIES, IpRateLimiter, RateLimitDecision, extract_client_ip,
+};
 mod secret_cipher;
 pub use secret_cipher::Aes256GcmEnvelopeCipher;
 mod session;
@@ -163,7 +167,10 @@ pub use local_setup::{
     LocalSetupId, RenewLocalSetup,
 };
 pub use oauth_client_admin::{IssuedClientSecret, OAuthClientAdminApi, OAuthClientEvent};
-pub use op_http::{ProviderLoginRouteOwner, SharedAuthApi, jwks_router, op_router};
+pub use op_http::{
+    OpRouterOptions, ProviderLoginRouteOwner, SharedAuthApi, jwks_router, op_router,
+    op_router_with_options, validate_login_ui_url,
+};
 pub use op_id_token::{
     ID_TOKEN_TYP, IdTokenError, MintIdToken, OidcIdTokenClaims, mint_id_token, verify_id_token,
 };

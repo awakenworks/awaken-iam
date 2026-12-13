@@ -1,12 +1,14 @@
 //! In-memory repository adapters for ADR-0032 (tests and local dev).
 
-use awaken_iam_contract::{AccountId, IdentityProviderKey, OrgId, OrganizationLoginPolicy};
+use awaken_iam_contract::{
+    AccountId, IdentityProviderKey, OrgId, OrganizationLoginPolicy, ScopeRef,
+};
 use awaken_iam_core::{
     LocalPasswordCredential, LocalPasswordRepository, OrganizationLoginPolicyRepository,
     RepositoryError, RepositoryResult, TenantIdpConnection, TenantIdpConnectionRepository,
 };
 
-use super::{InMemoryStore, checked_lock};
+use super::{InMemoryStore, checked_lock, ensure_admitted};
 
 impl LocalPasswordRepository for InMemoryStore {
     fn get_by_identifier(
@@ -74,6 +76,15 @@ impl OrganizationLoginPolicyRepository for InMemoryStore {
         mut policy: OrganizationLoginPolicy,
         expected_version: Option<u64>,
     ) -> RepositoryResult<OrganizationLoginPolicy> {
+        // Canonical lock order: authz -> identity (matches privacy erasure).
+        let authz = checked_lock(&self.authz, "authz")?;
+        ensure_admitted(
+            &authz,
+            &[ScopeRef::Org {
+                org_id: policy.org_id.clone(),
+            }],
+            &[],
+        )?;
         let mut guard = checked_lock(&self.identity, "identity")?;
         let existing_version = guard
             .org_login_policies
@@ -159,6 +170,15 @@ impl TenantIdpConnectionRepository for InMemoryStore {
     }
 
     fn create(&self, mut connection: TenantIdpConnection) -> RepositoryResult<TenantIdpConnection> {
+        // Canonical lock order: authz -> identity (matches privacy erasure).
+        let authz = checked_lock(&self.authz, "authz")?;
+        ensure_admitted(
+            &authz,
+            &[ScopeRef::Org {
+                org_id: connection.org_id.clone(),
+            }],
+            &[],
+        )?;
         let mut guard = checked_lock(&self.identity, "identity")?;
         let key = (connection.org_id.0.clone(), connection.id.clone());
         if guard.tenant_idp_connections.contains_key(&key)
@@ -182,6 +202,15 @@ impl TenantIdpConnectionRepository for InMemoryStore {
         mut connection: TenantIdpConnection,
         expected_version: u64,
     ) -> RepositoryResult<TenantIdpConnection> {
+        // Canonical lock order: authz -> identity (matches privacy erasure).
+        let authz = checked_lock(&self.authz, "authz")?;
+        ensure_admitted(
+            &authz,
+            &[ScopeRef::Org {
+                org_id: connection.org_id.clone(),
+            }],
+            &[],
+        )?;
         let mut guard = checked_lock(&self.identity, "identity")?;
         let key = (connection.org_id.0.clone(), connection.id.clone());
         let Some(existing) = guard.tenant_idp_connections.get(&key) else {

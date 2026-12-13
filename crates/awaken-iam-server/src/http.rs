@@ -24,6 +24,7 @@
 //!
 //! [`RouteSpec`]: crate::RouteSpec
 
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use awaken_iam_contract::{
@@ -82,9 +83,12 @@ pub fn authz_router(state: AuthzState) -> Router {
 /// Serve `router` on an already-bound listener until the process is signalled
 /// (SIGINT / Ctrl-C), then drain in-flight requests gracefully.
 pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
 }
 
 async fn shutdown_signal() {

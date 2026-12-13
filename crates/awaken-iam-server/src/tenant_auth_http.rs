@@ -2,8 +2,9 @@
 //! built-in Argon2id local password authentication, dynamic tenant IdP
 //! connections, and client login policy updates (ADR-0032).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use awaken_iam_contract::{
     AccountId, AccountStatus, AdminSetLocalPasswordRequest, ChangeLocalPasswordRequest,
@@ -21,17 +22,18 @@ use awaken_iam_core::{
     normalize_domain, normalize_login_identifier, tenant_provider_key,
     validate_organization_login_policy, verify_local_password_or_dummy,
 };
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 
+use crate::rate_limit::{IpRateLimiter, RateLimitDecision, extract_client_ip};
 use crate::{PolicyStore, SharedAuthApi, SharedDaemonState};
 
 const BROWSER_SESSION_TTL_SECS: u64 = 24 * 3_600;
-const DISCOVERY_WINDOW_SECS: u64 = 60;
-const MAX_RATE_LIMIT_KEYS: usize = 4_096;
+const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 60;
+const DEFAULT_RATE_LIMIT_BURST: u32 = 30;
 
 /// Runtime configuration for [`tenant_auth_router`].
 #[derive(Debug, Clone)]
@@ -41,8 +43,21 @@ pub struct TenantAuthConfig {
     /// no organization policy overrides it (fail-closed `false` by default).
     pub platform_allow_local_password: bool,
     pub password_policy: LocalPasswordPolicy,
-    /// Maximum `POST /v1/auth/discover` requests per client IP per 60 seconds.
+    /// Legacy alias for per-IP `POST /v1/auth/discover` requests per minute.
+    /// Used as fallback when `rate_limit_per_minute` is `None`.
     pub discovery_rate_limit_per_min: usize,
+    /// Sustained per-IP rate limit (requests per minute) for public auth
+    /// endpoints (`/v1/auth/discover` and `/v1/auth/local-password/login`).
+    /// `Some(0)` disables rate limiting; `None` falls back to
+    /// `discovery_rate_limit_per_min` (default 60/min).
+    pub rate_limit_per_minute: Option<u32>,
+    /// Token-bucket burst capacity per IP for public auth endpoints.
+    /// `None` defaults to `min(effective_rate_per_minute, 30)`.
+    pub rate_limit_burst: Option<u32>,
+    /// Whether to trust `X-Forwarded-For` when extracting client IP keys.
+    /// Fail-closed (`false`) by default so spoofable headers are ignored unless
+    /// deployed behind a trusted reverse proxy.
+    pub trust_forwarded_for: bool,
 }
 
 impl TenantAuthConfig {
@@ -51,35 +66,25 @@ impl TenantAuthConfig {
             issuer: issuer.into(),
             platform_allow_local_password: false,
             password_policy: LocalPasswordPolicy::default(),
-            discovery_rate_limit_per_min: 60,
+            discovery_rate_limit_per_min: DEFAULT_RATE_LIMIT_PER_MIN as usize,
+            rate_limit_per_minute: None,
+            rate_limit_burst: None,
+            trust_forwarded_for: false,
         }
     }
-}
 
-#[derive(Default)]
-struct DiscoveryRateLimiter {
-    buckets: HashMap<String, VecDeque<u64>>,
-}
-
-impl DiscoveryRateLimiter {
-    fn allow(&mut self, key: &str, now_secs: u64, limit: usize) -> bool {
-        if limit == 0 {
-            return true;
+    fn effective_rate_limit(&self) -> (u32, u32) {
+        let per_min = self.rate_limit_per_minute.unwrap_or_else(|| {
+            u32::try_from(self.discovery_rate_limit_per_min).unwrap_or(u32::MAX)
+        });
+        if per_min == 0 {
+            return (0, 0);
         }
-        let cutoff = now_secs.saturating_sub(DISCOVERY_WINDOW_SECS);
-        if self.buckets.len() >= MAX_RATE_LIMIT_KEYS && !self.buckets.contains_key(key) {
-            self.buckets
-                .retain(|_, q| q.back().is_some_and(|&ts| ts > cutoff));
-        }
-        let queue = self.buckets.entry(key.to_owned()).or_default();
-        while queue.front().is_some_and(|&ts| ts <= cutoff) {
-            queue.pop_front();
-        }
-        if queue.len() >= limit {
-            return false;
-        }
-        queue.push_back(now_secs);
-        true
+        let burst = self
+            .rate_limit_burst
+            .unwrap_or_else(|| per_min.min(DEFAULT_RATE_LIMIT_BURST))
+            .max(1);
+        (per_min, burst)
     }
 }
 
@@ -90,7 +95,8 @@ struct TenantAuthState<S> {
     store: Arc<S>,
     cipher: Arc<dyn SecretEnvelopeCipher>,
     config: TenantAuthConfig,
-    limiter: Arc<Mutex<DiscoveryRateLimiter>>,
+    discover_limiter: Arc<IpRateLimiter>,
+    login_limiter: Arc<IpRateLimiter>,
 }
 
 /// Mount all ADR-0032 public & administrative tenant-auth routes.
@@ -112,6 +118,7 @@ where
         + Clone
         + 'static,
 {
+    let (rate_per_min, burst) = config.effective_rate_limit();
     Router::new()
         .route("/v1/auth/discover", post(discover::<S>))
         .route(
@@ -153,7 +160,8 @@ where
             store,
             cipher,
             config,
-            limiter: Arc::new(Mutex::new(DiscoveryRateLimiter::default())),
+            discover_limiter: Arc::new(IpRateLimiter::new(rate_per_min, burst)),
+            login_limiter: Arc::new(IpRateLimiter::new(rate_per_min, burst)),
         })
 }
 
@@ -200,15 +208,19 @@ fn require_admin<S: PolicyStore>(
     guard.check_admin_headers(headers)
 }
 
-fn client_ip_key(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|ip| !ip.is_empty())
-        .unwrap_or("local")
-        .to_owned()
+fn rate_limited_response(retry_after_secs: u64, message: &'static str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::RETRY_AFTER, HeaderValue::from(retry_after_secs)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        Json(serde_json::json!({
+            "error": "rate_limited",
+            "message": message,
+        })),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)]
@@ -243,20 +255,21 @@ where
 
 async fn discover<S>(
     State(state): State<TenantAuthState<S>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(request): Json<LoginDiscoveryRequest>,
 ) -> Response
 where
     S: OAuthClientRepository + OrganizationLoginPolicyRepository + TenantIdpConnectionRepository,
 {
-    let now = crate::clock::unix_seconds();
-    let ip = client_ip_key(&headers);
-    if let Ok(mut limiter) = state.limiter.lock()
-        && !limiter.allow(&ip, now, state.config.discovery_rate_limit_per_min)
-    {
-        return error_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
+    let ip = extract_client_ip(
+        connect_info.map(|Extension(ConnectInfo(addr))| addr),
+        &headers,
+        state.config.trust_forwarded_for,
+    );
+    if let RateLimitDecision::Limited { retry_after_secs } = state.discover_limiter.check(&ip) {
+        return rate_limited_response(
+            retry_after_secs,
             "too many discovery requests; try again later",
         );
     }
@@ -287,6 +300,8 @@ where
 
 async fn local_password_login<S>(
     State(state): State<TenantAuthState<S>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(request): Json<LocalPasswordLoginRequest>,
 ) -> Response
 where
@@ -297,6 +312,17 @@ where
         + TenantIdpConnectionRepository
         + AuditSink,
 {
+    let ip = extract_client_ip(
+        connect_info.map(|Extension(ConnectInfo(addr))| addr),
+        &headers,
+        state.config.trust_forwarded_for,
+    );
+    if let RateLimitDecision::Limited { retry_after_secs } = state.login_limiter.check(&ip) {
+        return rate_limited_response(
+            retry_after_secs,
+            "too many sign-in attempts; try again later",
+        );
+    }
     let (client_policy, org_policy) = match resolve_client_and_org_policy(
         state.store.as_ref(),
         request.client_id.as_deref(),
@@ -1169,6 +1195,7 @@ mod tests {
     use awaken_iam_core::{HttpRequest, HttpTransport, RegisteredClient, RoleBinding, RoleId};
     use axum::body::Body;
     use axum::http::Request;
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     use crate::{

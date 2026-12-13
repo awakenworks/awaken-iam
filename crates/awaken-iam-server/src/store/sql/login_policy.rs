@@ -3,7 +3,7 @@
 //! the durable self-hosted AEAD envelope key.
 
 use awaken_iam_contract::{
-    AccountId, IdentityProviderKey, IdentityProviderKind, OrgId, OrganizationLoginPolicy,
+    AccountId, IdentityProviderKey, IdentityProviderKind, OrgId, OrganizationLoginPolicy, ScopeRef,
     Timestamp, VerifiedDomain, WeComSubjectMode,
 };
 use awaken_iam_core::{
@@ -281,8 +281,11 @@ impl<B: SqlConn> OrganizationLoginPolicyRepository for SqlStore<B> {
         let enabled_json = json_encode(&policy.enabled_connection_ids, "enabled_connection_ids")?;
         let org_id = policy.org_id.0.clone();
 
-        let mut committed_version = 1;
-        self.backend.with_transaction(&mut |tx| {
+        let org_scope = ScopeRef::Org {
+            org_id: policy.org_id.clone(),
+        };
+        let committed_version = self.with_policy_transaction(|tx, _| {
+            self.ensure_scope_admission(tx, std::slice::from_ref(&org_scope), &[])?;
             let select = format!(
                 "SELECT CAST(version AS TEXT) FROM {policies_table} WHERE org_id = ?"
             );
@@ -372,8 +375,7 @@ impl<B: SqlConn> OrganizationLoginPolicyRepository for SqlStore<B> {
                     ],
                 )?;
             }
-            committed_version = next_version;
-            Ok(())
+            Ok(next_version)
         })?;
 
         policy.version = committed_version;
@@ -472,29 +474,34 @@ impl<B: SqlConn> TenantIdpConnectionRepository for SqlStore<B> {
              CAST(? AS BIGINT), ?)",
             t = self.table("tenant_idp_connections")
         );
-        self.backend.execute(
-            &sql,
-            &[
-                p(connection.org_id.0.clone()),
-                p(connection.id.clone()),
-                p(connection.provider_key.0.clone()),
-                p(kind),
-                p(connection.display_name.clone()),
-                connection.issuer_url.clone(),
-                connection.authorization_endpoint.clone(),
-                connection.token_endpoint.clone(),
-                connection.userinfo_endpoint.clone(),
-                p(connection.client_id.clone()),
-                p(secret_b64),
-                connection.agent_id.clone(),
-                connection.tenant_key.clone(),
-                wecom_mode,
-                p(scopes),
-                bool_to_param(connection.enabled),
-                p(connection.version.to_string()),
-                p(connection.updated_at.0.clone()),
-            ],
-        )?;
+        let org_scope = ScopeRef::Org {
+            org_id: connection.org_id.clone(),
+        };
+        let params = vec![
+            p(connection.org_id.0.clone()),
+            p(connection.id.clone()),
+            p(connection.provider_key.0.clone()),
+            p(kind),
+            p(connection.display_name.clone()),
+            connection.issuer_url.clone(),
+            connection.authorization_endpoint.clone(),
+            connection.token_endpoint.clone(),
+            connection.userinfo_endpoint.clone(),
+            p(connection.client_id.clone()),
+            p(secret_b64),
+            connection.agent_id.clone(),
+            connection.tenant_key.clone(),
+            wecom_mode,
+            p(scopes),
+            bool_to_param(connection.enabled),
+            p(connection.version.to_string()),
+            p(connection.updated_at.0.clone()),
+        ];
+        self.with_policy_transaction(|tx, _| {
+            self.ensure_scope_admission(tx, std::slice::from_ref(&org_scope), &[])?;
+            tx.execute(&sql, &params)?;
+            Ok(())
+        })?;
         Ok(connection)
     }
 
@@ -506,48 +513,59 @@ impl<B: SqlConn> TenantIdpConnectionRepository for SqlStore<B> {
         let next_version = expected_version.saturating_add(1);
         let scopes = json_encode(&connection.scopes, "tenant idp scopes")?;
         let secret_b64 = URL_SAFE_NO_PAD.encode(&connection.encrypted_secret);
+        let table = self.table("tenant_idp_connections");
         let sql = format!(
-            "UPDATE {t} SET display_name = ?, issuer_url = ?, authorization_endpoint = ?, \
+            "UPDATE {table} SET display_name = ?, issuer_url = ?, authorization_endpoint = ?, \
              token_endpoint = ?, userinfo_endpoint = ?, client_id = ?, encrypted_secret = ?, \
              agent_id = ?, tenant_key = ?, scopes = ?j, enabled = CAST(? AS INTEGER), \
              version = CAST(? AS BIGINT), updated_at = ? \
-             WHERE org_id = ? AND id = ? AND version = CAST(? AS BIGINT)",
-            t = self.table("tenant_idp_connections")
+             WHERE org_id = ? AND id = ? AND version = CAST(? AS BIGINT)"
         );
-        let affected = self.backend.execute(
-            &sql,
-            &[
-                p(connection.display_name.clone()),
-                connection.issuer_url.clone(),
-                connection.authorization_endpoint.clone(),
-                connection.token_endpoint.clone(),
-                connection.userinfo_endpoint.clone(),
-                p(connection.client_id.clone()),
-                p(secret_b64),
-                connection.agent_id.clone(),
-                connection.tenant_key.clone(),
-                p(scopes),
-                bool_to_param(connection.enabled),
-                p(next_version.to_string()),
-                p(connection.updated_at.0.clone()),
-                p(connection.org_id.0.clone()),
-                p(connection.id.clone()),
-                p(expected_version.to_string()),
-            ],
-        )?;
-        if affected == 0 {
-            if TenantIdpConnectionRepository::get(self, &connection.org_id, &connection.id)?
-                .is_none()
-            {
-                return Err(RepositoryError::NotFound(format!(
-                    "tenant IdP connection {}/{} not found",
-                    connection.org_id.0, connection.id
+        let exists_sql = format!("SELECT id FROM {table} WHERE org_id = ? AND id = ?");
+        let org_scope = ScopeRef::Org {
+            org_id: connection.org_id.clone(),
+        };
+        let params = vec![
+            p(connection.display_name.clone()),
+            connection.issuer_url.clone(),
+            connection.authorization_endpoint.clone(),
+            connection.token_endpoint.clone(),
+            connection.userinfo_endpoint.clone(),
+            p(connection.client_id.clone()),
+            p(secret_b64),
+            connection.agent_id.clone(),
+            connection.tenant_key.clone(),
+            p(scopes),
+            bool_to_param(connection.enabled),
+            p(next_version.to_string()),
+            p(connection.updated_at.0.clone()),
+            p(connection.org_id.0.clone()),
+            p(connection.id.clone()),
+            p(expected_version.to_string()),
+        ];
+        let org_id_raw = connection.org_id.0.clone();
+        let conn_id_raw = connection.id.clone();
+        self.with_policy_transaction(|tx, _| {
+            self.ensure_scope_admission(tx, std::slice::from_ref(&org_scope), &[])?;
+            let affected = tx.execute(&sql, &params)?;
+            if affected == 0 {
+                if tx
+                    .query(
+                        &exists_sql,
+                        &[p(org_id_raw.clone()), p(conn_id_raw.clone())],
+                    )?
+                    .is_empty()
+                {
+                    return Err(RepositoryError::NotFound(format!(
+                        "tenant IdP connection {org_id_raw}/{conn_id_raw} not found"
+                    )));
+                }
+                return Err(RepositoryError::Conflict(format!(
+                    "stale tenant IdP connection version (expected {expected_version})"
                 )));
             }
-            return Err(RepositoryError::Conflict(format!(
-                "stale tenant IdP connection version (expected {expected_version})"
-            )));
-        }
+            Ok(())
+        })?;
         connection.version = next_version;
         Ok(connection)
     }

@@ -199,9 +199,23 @@ impl OrgPrivacyRepository for InMemoryStore {
         identity
             .api_tokens_by_prefix
             .retain(|_, token_id| retained_token_ids.contains(token_id));
+        let login_policy_removed = identity.org_login_policies.remove(&id.0).is_some();
+        let domains_before = identity.org_verified_domains.len();
+        identity
+            .org_verified_domains
+            .retain(|_, owner| owner != &id.0);
+        let idp_before = identity.tenant_idp_connections.len();
+        identity
+            .tenant_idp_connections
+            .retain(|(owner, _), _| owner != &id.0);
+        let tenant_auth_changed = login_policy_removed
+            || domains_before != identity.org_verified_domains.len()
+            || idp_before != identity.tenant_idp_connections.len();
 
-        let changed =
-            confirmed || authz_before != authz_after || token_count != identity.api_tokens.len();
+        let changed = confirmed
+            || authz_before != authz_after
+            || token_count != identity.api_tokens.len()
+            || tenant_auth_changed;
         let terminal = OrgPrivacyTerminal {
             scope: privacy,
             group_ids,
@@ -234,6 +248,9 @@ mod tests {
         workspaces: Vec<WorkspaceOrgEdge>,
         tokens: Vec<ApiToken>,
         prefixes: BTreeMap<String, String>,
+        org_login_policies: BTreeMap<String, awaken_iam_contract::OrganizationLoginPolicy>,
+        org_verified_domains: BTreeMap<String, String>,
+        tenant_idp_connection_keys: Vec<(String, String)>,
         audit: Vec<AuditEvent>,
         fence: Fence,
     }
@@ -287,6 +304,9 @@ mod tests {
             workspaces: authz.workspace_orgs.values().cloned().collect(),
             tokens: identity.api_tokens.values().cloned().collect(),
             prefixes: identity.api_tokens_by_prefix.clone(),
+            org_login_policies: identity.org_login_policies.clone(),
+            org_verified_domains: identity.org_verified_domains.clone(),
+            tenant_idp_connection_keys: identity.tenant_idp_connections.keys().cloned().collect(),
             audit: audit.clone(),
             fence: *fence,
         }

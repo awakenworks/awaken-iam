@@ -125,7 +125,16 @@ impl<B: SqlConn> OrgPrivacyRepository for SqlStore<B> {
                 let next_revision = revision.checked_add(1).filter(|value| *value <= i64::MAX as u64).ok_or_else(|| RepositoryError::Backend("Directory revision exhausted".into()))?;
                 transaction.execute(&format!("UPDATE {} SET revision=CAST(CAST(? AS TEXT) AS BIGINT) WHERE org_id=?", self.table("directory_fence")), &[p(next_revision.to_string()),p(id.0.clone())])?;
             }
-            for (table,column) in [("product_space_bindings","org_id"),("directory_nodes","org_id"),("invitations","org_id"),("groups","org_id"),("workspace_org_edges","org_id")] {
+            for (table,column) in [
+                ("product_space_bindings","org_id"),
+                ("directory_nodes","org_id"),
+                ("invitations","org_id"),
+                ("groups","org_id"),
+                ("workspace_org_edges","org_id"),
+                ("org_verified_domains","org_id"),
+                ("org_login_policies","org_id"),
+                ("tenant_idp_connections","org_id"),
+            ] {
                 changed |= transaction.execute(&format!("DELETE FROM {} WHERE {column}=?", self.table(table)), &[p(id.0.clone())])? != 0;
             }
             let terminal = OrgPrivacyTerminal { scope: privacy.without_projected_resources(&projected_keys), group_ids, erasure_version: next, confirmed_organization: confirmed };

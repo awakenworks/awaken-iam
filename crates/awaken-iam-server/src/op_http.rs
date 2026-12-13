@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 mod client_auth;
+mod login_page;
 #[cfg(test)]
 mod step_up_tests;
+
+pub use login_page::{OpRouterOptions, validate_login_ui_url};
 
 use crate::{
     AccessTokenExchange, AuthApi, AuthApiError, DownstreamAuthorizeRequest,
@@ -44,6 +47,7 @@ pub enum ProviderLoginRouteOwner {
 struct OpHttpState {
     auth: SharedAuthApi,
     issuer: Arc<str>,
+    options: OpRouterOptions,
 }
 
 /// Bind the canonical public OP endpoints over `auth`.
@@ -57,9 +61,26 @@ pub fn op_router(
     issuer: impl Into<String>,
     provider_login_owner: ProviderLoginRouteOwner,
 ) -> Router {
+    op_router_with_options(
+        auth,
+        issuer,
+        provider_login_owner,
+        OpRouterOptions::default(),
+    )
+}
+
+/// Bind the canonical public OP endpoints with explicit hosted login UI and
+/// tenant discovery presentation options.
+pub fn op_router_with_options(
+    auth: SharedAuthApi,
+    issuer: impl Into<String>,
+    provider_login_owner: ProviderLoginRouteOwner,
+    options: OpRouterOptions,
+) -> Router {
     let state = OpHttpState {
         auth,
         issuer: Arc::from(issuer.into()),
+        options,
     };
     let app = Router::new()
         .route(
@@ -296,6 +317,7 @@ async fn authorize(
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
     let return_to = authorize_return_to(&query, authenticated_after);
+    let client_id = query.client_id.clone();
     let cookie_header = headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
@@ -316,12 +338,13 @@ async fn authorize(
         code_expires_at: crate::clock::timestamp(now + AUTHORIZATION_CODE_TTL_SECS),
         authenticated_after,
     };
-    let requested_org = query
+    let organization = query
         .organization
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(|v| awaken_iam_contract::OrgId(v.to_owned()));
+        .map(str::to_owned);
+    let requested_org = organization.clone().map(awaken_iam_contract::OrgId);
     let authorization = state
         .auth
         .lock()
@@ -333,10 +356,14 @@ async fn authorize(
             AuthApiError::Unauthenticated
             | AuthApiError::Login(_)
             | AuthApiError::ReauthenticationRequired,
-        ) => login_required(&state, &return_to).await,
-        Err(AuthApiError::PasswordChangeRequired) => {
-            oauth_error(StatusCode::FORBIDDEN, "password_change_required")
-        }
+        ) => login_required(&state, &return_to, &client_id, organization.as_deref()).await,
+        Err(AuthApiError::PasswordChangeRequired) => password_change_required(
+            &state,
+            &headers,
+            &return_to,
+            &client_id,
+            organization.as_deref(),
+        ),
         Err(AuthApiError::OAuthProvider(error)) => oauth_provider_error(error),
         Err(_) => oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
@@ -409,25 +436,44 @@ fn authorize_return_to(query: &AuthorizeQuery, authenticated_after: Option<i64>)
     format!("/v1/oauth/authorize?{}", encoded.finish())
 }
 
-async fn login_required(state: &OpHttpState, return_to: &str) -> Response {
+async fn login_required(
+    state: &OpHttpState,
+    return_to: &str,
+    client_id: &str,
+    organization: Option<&str>,
+) -> Response {
+    if let Some(base_url) = state.options.login_ui_url.as_deref()
+        && let Some(target) = login_page::build_external_login_ui_redirect(
+            base_url,
+            None,
+            return_to,
+            client_id,
+            organization,
+        )
+    {
+        return login_page::found_redirect(&target);
+    }
+
     let providers = state.auth.lock().await.list_providers();
+    if state.options.enable_discovery_ui {
+        return login_page::render_discovery_login_page(
+            return_to,
+            client_id,
+            organization,
+            &providers,
+        );
+    }
+
     if providers.is_empty() {
         return oauth_error(StatusCode::UNAUTHORIZED, "login_required");
     }
 
-    let login_url = |provider_key: &str| {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("return_to", return_to);
-        let mut path = url::Url::parse("https://iam.invalid/v1/auth/login/")
-            .expect("static login base URL is valid");
-        path.path_segments_mut()
-            .expect("static login base URL can hold path segments")
-            .pop_if_empty()
-            .push(provider_key);
-        format!("{}?{}", path.path(), query.finish())
-    };
     if providers.len() == 1 {
-        return Redirect::to(&login_url(&providers[0].provider_key.0)).into_response();
+        return Redirect::to(&login_page::provider_login_url(
+            &providers[0].provider_key.0,
+            return_to,
+        ))
+        .into_response();
     }
 
     let choices = providers
@@ -435,8 +481,11 @@ async fn login_required(state: &OpHttpState, return_to: &str) -> Response {
         .map(|provider| {
             format!(
                 "<li><a href=\"{}\">Continue with {}</a></li>",
-                html_escape(&login_url(&provider.provider_key.0)),
-                html_escape(&provider.display_name),
+                login_page::html_escape(&login_page::provider_login_url(
+                    &provider.provider_key.0,
+                    return_to
+                )),
+                login_page::html_escape(&provider.display_name),
             )
         })
         .collect::<String>();
@@ -446,6 +495,30 @@ async fn login_required(state: &OpHttpState, return_to: &str) -> Response {
          <ul>{choices}</ul></main>"
     ))
     .into_response()
+}
+
+fn password_change_required(
+    state: &OpHttpState,
+    headers: &HeaderMap,
+    return_to: &str,
+    client_id: &str,
+    organization: Option<&str>,
+) -> Response {
+    if !login_page::prefers_html(headers) {
+        return oauth_error(StatusCode::FORBIDDEN, "password_change_required");
+    }
+    if let Some(base_url) = state.options.login_ui_url.as_deref()
+        && let Some(target) = login_page::build_external_login_ui_redirect(
+            base_url,
+            Some("password_change_required"),
+            return_to,
+            client_id,
+            organization,
+        )
+    {
+        return login_page::found_redirect(&target);
+    }
+    login_page::render_password_change_page(return_to, client_id, organization)
 }
 
 #[derive(Deserialize)]
@@ -546,15 +619,6 @@ async fn complete_provider_login(
         Ok(Err(error)) => provider_login_error(error),
         Err(_) => oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 /// `POST /v1/oauth/token`: resolve client credentials (`client_secret_basic`,
