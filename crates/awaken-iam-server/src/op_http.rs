@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 mod client_auth;
+mod csrf;
 mod login_page;
 mod session_routes;
 #[cfg(test)]
 mod step_up_tests;
 
+pub use csrf::verify_cookie_csrf;
 pub use login_page::{OpRouterOptions, validate_login_ui_url};
 
 use crate::{
@@ -546,10 +548,17 @@ fn redirect_with_cookies(location: &str, cookies: &[&str]) -> Response {
     response
 }
 
-fn provider_login_error(error: AuthApiError) -> Response {
+pub(super) fn provider_login_error(error: AuthApiError) -> Response {
     match error {
         AuthApiError::UnknownProvider(_) => oauth_error(StatusCode::NOT_FOUND, "invalid_request"),
-        AuthApiError::ProviderDisabled(_) => oauth_error(StatusCode::FORBIDDEN, "access_denied"),
+        AuthApiError::ProviderDisabled(_) | AuthApiError::AccountDisabled => {
+            oauth_error(StatusCode::FORBIDDEN, "access_denied")
+        }
+        AuthApiError::Unauthenticated => oauth_error(StatusCode::UNAUTHORIZED, "unauthenticated"),
+        AuthApiError::Login(awaken_iam_core::IamError::DuplicateExternalIdentity { .. })
+        | AuthApiError::Repository(awaken_iam_core::RepositoryError::Conflict(_)) => {
+            oauth_error(StatusCode::CONFLICT, "already_linked")
+        }
         AuthApiError::Provider(_) | AuthApiError::Repository(_) => {
             oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
         }
@@ -610,14 +619,15 @@ async fn complete_provider_login(
     let auth = state.auth.clone();
     match tokio::task::spawn_blocking(move || auth.blocking_lock().complete_callback(request)).await
     {
-        Ok(Ok(completed)) => redirect_with_cookies(
-            &completed.redirect_to,
-            &[
-                &completed.set_session_cookie,
-                &completed.clear_login_cookie,
-                &completed.clear_login_proof_cookie,
-            ],
-        ),
+        Ok(Ok(completed)) => {
+            let mut cookies = Vec::with_capacity(3);
+            if let Some(session_cookie) = completed.set_session_cookie.as_deref() {
+                cookies.push(session_cookie);
+            }
+            cookies.push(&completed.clear_login_cookie);
+            cookies.push(&completed.clear_login_proof_cookie);
+            redirect_with_cookies(&completed.redirect_to, &cookies)
+        }
         Ok(Err(error)) => provider_login_error(error),
         Err(_) => oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
@@ -992,6 +1002,8 @@ mod tests {
             .unwrap();
         let session_cookie = completed
             .set_session_cookie
+            .as_deref()
+            .unwrap()
             .split(';')
             .next()
             .unwrap()

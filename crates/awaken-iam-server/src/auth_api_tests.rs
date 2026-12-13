@@ -1,7 +1,7 @@
 use super::*;
 use crate::{DEFAULT_SESSION_COOKIE_NAME, InMemoryStore};
 use awaken_iam_contract::{IdentityProviderConfigId, IdentityProviderKind};
-use awaken_iam_core::{OAuthAuthorizationRequest, TokenRedemption};
+use awaken_iam_core::{AuthorizationUrlRequest, OAuthAuthorizationRequest, TokenRedemption};
 
 /// Deterministic entropy so minted ids and secrets are reproducible.
 #[derive(Clone, Default)]
@@ -233,6 +233,8 @@ fn full_login_loop_provisions_account_and_establishes_session() {
     assert!(
         result
             .set_session_cookie
+            .as_deref()
+            .unwrap()
             .contains(DEFAULT_SESSION_COOKIE_NAME)
     );
     assert!(result.clear_login_cookie.contains("; Max-Age=0"));
@@ -241,7 +243,7 @@ fn full_login_loop_provisions_account_and_establishes_session() {
     // The new session resolves from its cookie.
     let session_cookie = {
         let token = SessionCookieConfig::default()
-            .extract_token(&result.set_session_cookie)
+            .extract_token(result.set_session_cookie.as_deref().unwrap())
             .unwrap();
         format!("{DEFAULT_SESSION_COOKIE_NAME}={token}")
     };
@@ -282,7 +284,7 @@ fn shared_session_repository_survives_auth_api_reconstruction_and_logout() {
     let login = start(&mut first, Some("/dashboard"));
     let established = callback(&mut first, &login, "subject-1:user@example.com").unwrap();
     let token = SessionCookieConfig::default()
-        .extract_token(&established.set_session_cookie)
+        .extract_token(established.set_session_cookie.as_deref().unwrap())
         .unwrap();
     let cookie = format!("{DEFAULT_SESSION_COOKIE_NAME}={token}");
     drop(first);
@@ -429,7 +431,7 @@ fn logout_revokes_session_and_clears_cookie() {
     let outcome = start(&mut api, Some("/dashboard"));
     let result = callback(&mut api, &outcome, "subject-1:user@example.com").unwrap();
     let token = SessionCookieConfig::default()
-        .extract_token(&result.set_session_cookie)
+        .extract_token(result.set_session_cookie.as_deref().unwrap())
         .unwrap();
     let cookie = format!("{DEFAULT_SESSION_COOKIE_NAME}={token}");
 
@@ -625,7 +627,7 @@ fn userinfo_projects_session_subject_and_claims() {
     let result = callback(&mut api, &outcome, "subject-1:user@example.com").unwrap();
     let session_cookie = {
         let token = SessionCookieConfig::default()
-            .extract_token(&result.set_session_cookie)
+            .extract_token(result.set_session_cookie.as_deref().unwrap())
             .unwrap();
         format!("{DEFAULT_SESSION_COOKIE_NAME}={token}")
     };
@@ -665,7 +667,7 @@ fn userinfo_fails_closed_after_logout() {
     let outcome = start(&mut api, Some("/dashboard"));
     let result = callback(&mut api, &outcome, "subject-1:user@example.com").unwrap();
     let token = SessionCookieConfig::default()
-        .extract_token(&result.set_session_cookie)
+        .extract_token(result.set_session_cookie.as_deref().unwrap())
         .unwrap();
     let cookie = format!("{DEFAULT_SESSION_COOKIE_NAME}={token}");
 
@@ -687,7 +689,7 @@ fn logged_in_session(api: &mut AuthApi<SequentialEntropy>) -> (CallbackOutcome, 
     let outcome = start(api, Some("/dashboard"));
     let result = callback(api, &outcome, "subject-1:user@example.com").unwrap();
     let token = SessionCookieConfig::default()
-        .extract_token(&result.set_session_cookie)
+        .extract_token(result.set_session_cookie.as_deref().unwrap())
         .unwrap();
     let cookie = format!("{DEFAULT_SESSION_COOKIE_NAME}={token}");
     (result, cookie)

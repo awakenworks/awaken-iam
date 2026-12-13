@@ -18,7 +18,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use awaken_iam_contract::{IdentityProviderKey, OAuthLoginState, OAuthLoginStateId, Timestamp};
+use awaken_iam_contract::{
+    AccountId, IdentityProviderKey, OAuthLoginState, OAuthLoginStateId, Timestamp,
+};
 
 use crate::{IamError, LoginBinding, LoginFlowRepository, RepositoryError};
 
@@ -81,6 +83,9 @@ pub struct BeginLogin {
     pub created_at: Timestamp,
     /// Challenge expiration timestamp; must be strictly after `created_at`.
     pub expires_at: Timestamp,
+    /// When set, completing this challenge links the verified external identity
+    /// to this existing account instead of signing in or creating a new account.
+    pub link_account_id: Option<AccountId>,
 }
 
 /// Cleartext secrets returned once to the caller of [`OAuthChallengeService::begin_login`].
@@ -173,6 +178,7 @@ impl<E: EntropySource> OAuthChallengeService<E> {
             created_at: request.created_at,
             expires_at: request.expires_at,
             consumed_at: None,
+            link_account_id: request.link_account_id,
         };
 
         repository
@@ -367,6 +373,7 @@ mod tests {
             include_pkce,
             created_at: Timestamp("2026-06-19T00:00:00Z".into()),
             expires_at: Timestamp("2026-06-19T00:05:00Z".into()),
+            link_account_id: None,
         }
     }
 

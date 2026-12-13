@@ -140,6 +140,11 @@ pub fn bundles() -> Vec<MigrationBundle> {
                     "durable refresh tokens and access-token jti revocations",
                     IDENTITY_0011,
                 ),
+                (
+                    12,
+                    "target account id for verified OAuth identity linking flows",
+                    IDENTITY_0012,
+                ),
             ],
         ),
         bundle(
@@ -498,6 +503,11 @@ CREATE TABLE {prefix}_access_token_revocations (\
  revoked_at TEXT NOT NULL);\n\
 CREATE INDEX {prefix}_access_token_revocations_expiry_idx \
  ON {prefix}_access_token_revocations (expires_at_unix_secs);";
+
+// Optional target account bound to an in-flight OAuth challenge when the flow
+// was initiated to link an additional external identity to an existing signed-in
+// account. Nullable: regular sign-in flows leave this NULL.
+const IDENTITY_0012: &str = "ALTER TABLE {prefix}_login_flows ADD COLUMN link_account_id TEXT;";
 
 // --- iam.authz DDL ---------------------------------------------------------
 //

@@ -427,6 +427,10 @@ pub struct OAuthLoginState {
     pub expires_at: Timestamp,
     /// Consumption timestamp. Consumed states cannot be reused.
     pub consumed_at: Option<Timestamp>,
+    /// When set, completing this OAuth login flow links the verified external
+    /// identity to this existing account instead of signing in / creating a new account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_account_id: Option<AccountId>,
 }
 
 /// Login session for an authenticated account.

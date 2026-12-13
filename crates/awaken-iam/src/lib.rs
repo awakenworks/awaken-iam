@@ -85,12 +85,13 @@ pub use awaken_iam_server::{
     PolicyAdminApi, PolicyStore, PostgresBackend, PrincipalResolutionFailure, ProviderRegistration,
     ProviderSummary, RateLimitDecision, RefreshGrant, ReturnToDecision, ReturnToPolicy,
     RevokeOutcome, RevokeToken, RevokeTokenHint, RouteSpec, SameSite, SessionCookieConfig,
-    SessionGateway, Signer, SignerError, SqliteBackend, StartLogin, StartLoginOutcome,
-    TOKEN_EXCHANGE_GRANT_TYPE, TenantAuthConfig, TenantIdpResolver, TokenExchangeError,
-    TokenExchangeRequest, TokenExchangeResponse, TokenGrant, TrustedIssuer, TrustedIssuerRegistry,
-    UnlinkIdentity, WorkloadBinding, attenuate, bundles, me_router, mint_capability,
-    op_router_with_options, postgres_migrated_store, sqlite_in_memory_store, sqlite_migrated_store,
-    tenant_auth_router, validate_login_ui_url, verify_capability,
+    SessionGateway, Signer, SignerError, SqliteBackend, StartLinkIdentity, StartLogin,
+    StartLoginOutcome, TOKEN_EXCHANGE_GRANT_TYPE, TenantAuthConfig, TenantIdpResolver,
+    TokenExchangeError, TokenExchangeRequest, TokenExchangeResponse, TokenGrant, TrustedIssuer,
+    TrustedIssuerRegistry, UnlinkIdentity, WorkloadBinding, attenuate, bundles, me_router,
+    mint_capability, op_router_with_options, postgres_migrated_store, sqlite_in_memory_store,
+    sqlite_migrated_store, tenant_auth_router, validate_login_ui_url, verify_capability,
+    verify_cookie_csrf,
 };
 
 #[cfg(test)]

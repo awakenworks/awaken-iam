@@ -29,7 +29,7 @@
 //! | `DELETE /v1/session` | [`AuthApi::logout`] |
 //! | `GET /v1/oauth/userinfo` | [`AuthApi::userinfo`] |
 //! | `GET /v1/account/identities` | [`AuthApi::list_identities`] |
-//! | `POST /v1/account/identities` | [`AuthApi::link_identity`] |
+//! | `POST /v1/account/identities` | [`AuthApi::start_link_identity`] |
 //! | `DELETE /v1/account/identities/{provider}/{subject}` | [`AuthApi::unlink_identity`] |
 //!
 //! Product services (Oversight Cloud, Pack Hub, Awaken Next Cloud) consume this
@@ -76,14 +76,14 @@ use awaken_iam_contract::{
 };
 use awaken_iam_core::{
     AccessTokenRevocationRepository, AccountIdentityRepository, AccountRepository, AuditSink,
-    AuthCodeRepository, AuthorizationUrlRequest, AuthorizedGrant, BeginLogin, CallbackExchange,
-    EntropySource, EstablishSession, ExternalIdentityRepository, IamError, IdentityProviderAdapter,
-    LocalPasswordRepository, LoginAttempt, LoginFlowRepository, MintRefreshToken,
-    OAuthAuthorizationServer, OAuthChallengeService, OAuthClientRegistry, OAuthClientRepository,
-    OAuthProviderError, OrganizationLoginPolicyRepository, OsEntropy, ProviderError,
-    RefreshTokenDirectory, RefreshTokenMinter, RefreshTokenRepository, RegisteredClient,
-    RepositoryError, SessionRepository, parse_presented_refresh_token,
-    session_authentication_with_local_password, session_satisfies_org_policy,
+    AuthCodeRepository, AuthorizedGrant, CallbackExchange, EntropySource, EstablishSession,
+    ExternalIdentityRepository, IamError, IdentityProviderAdapter, LocalPasswordRepository,
+    LoginAttempt, LoginFlowRepository, MintRefreshToken, OAuthAuthorizationServer,
+    OAuthChallengeService, OAuthClientRegistry, OAuthClientRepository, OAuthProviderError,
+    OrganizationLoginPolicyRepository, OsEntropy, ProviderError, RefreshTokenDirectory,
+    RefreshTokenMinter, RefreshTokenRepository, RegisteredClient, RepositoryError,
+    SessionRepository, parse_presented_refresh_token, session_authentication_with_local_password,
+    session_satisfies_org_policy,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -95,6 +95,8 @@ pub use channel::{ChannelAuthenticationError, ChannelVerifier};
 mod delegation;
 mod durability;
 pub use durability::DEFAULT_AUTH_AUDIT_BUFFER_LIMIT;
+mod linking;
+pub use linking::StartLinkIdentity;
 mod personal;
 mod token_requests;
 pub use token_requests::{
@@ -530,18 +532,20 @@ pub struct CallbackRequest {
     pub session_cookie_max_age_secs: Option<u64>,
 }
 
-/// Result of completing a login.
+/// Result of completing a login or verified identity-linking callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackOutcome {
-    /// Destination to redirect the browser to after login.
+    /// Destination to redirect the browser to after login or identity link.
     pub redirect_to: String,
-    /// `Set-Cookie` header value establishing the session cookie.
-    pub set_session_cookie: String,
+    /// `Set-Cookie` header value establishing the session cookie on login.
+    /// `None` when the callback completed a verified identity-linking flow that
+    /// preserved the caller's existing session.
+    pub set_session_cookie: Option<String>,
     /// `Set-Cookie` header value clearing the login correlation cookie.
     pub clear_login_cookie: String,
     /// `Set-Cookie` header value clearing the callback-proof cookie.
     pub clear_login_proof_cookie: String,
-    /// Public, token-free view of the new session.
+    /// Public, token-free view of the established (or preserved) session.
     pub session: SessionView,
     /// Whether a new account was provisioned on this login.
     pub registered: bool,
@@ -735,105 +739,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// `GET /v1/auth/login/{provider}`: mint a challenge and build the provider
     /// authorization redirect plus its correlation cookie.
     pub fn start_login(&mut self, request: StartLogin) -> Result<StartLoginOutcome, AuthApiError> {
-        let dynamic_provider = match self.provider_index(&request.provider_key) {
-            Ok(_) => None,
-            Err(AuthApiError::UnknownProvider(_)) => {
-                let Some(resolver) = self.dynamic_providers.as_ref() else {
-                    return Err(AuthApiError::UnknownProvider(request.provider_key));
-                };
-                match resolver.resolve(&request.provider_key)? {
-                    Some(reg) => Some(reg),
-                    None => return Err(AuthApiError::UnknownProvider(request.provider_key)),
-                }
-            }
-            Err(err) => return Err(err),
-        };
-
-        let (enabled, include_nonce, include_pkce) = if let Some(ref reg) = dynamic_provider {
-            (reg.config.enabled, reg.include_nonce, reg.include_pkce)
-        } else {
-            let index = self.provider_index(&request.provider_key)?;
-            let p = &self.providers[index];
-            (p.config.enabled, p.include_nonce, p.include_pkce)
-        };
-        if !enabled {
-            return Err(AuthApiError::ProviderDisabled(request.provider_key));
-        }
-
-        let return_to = self.return_to.resolve(request.return_to.as_deref());
-        if return_to.was_rejected()
-            && let Some(rejected) = request.return_to.clone()
-        {
-            self.record_audit(AuthAuditEvent::ReturnToRejected {
-                provider_key: request.provider_key.clone(),
-                rejected,
-                at: request.created_at.clone(),
-            });
-        }
-
-        let login_state_id = OAuthLoginStateId(self.mint_id("login"));
-
-        let issued = self.challenge.begin_login(
-            self.login_flows.as_ref(),
-            BeginLogin {
-                id: login_state_id.clone(),
-                provider_key: request.provider_key.clone(),
-                return_to: Some(return_to.destination().to_owned()),
-                include_nonce,
-                include_pkce,
-                created_at: request.created_at.clone(),
-                expires_at: request.expires_at,
-            },
-        )?;
-
-        let redirect = if let Some(ref reg) = dynamic_provider {
-            let url_request = AuthorizationUrlRequest {
-                redirect_uri: reg.redirect_uri.clone(),
-                state: issued.secrets.state.clone(),
-                nonce: issued.secrets.nonce.clone(),
-                pkce_challenge: issued.secrets.pkce_challenge.clone(),
-                scopes: reg.scopes.clone(),
-            };
-            reg.adapter.authorization_url(&reg.config, &url_request)?
-        } else {
-            let index = self.provider_index(&request.provider_key)?;
-            let provider = &self.providers[index];
-            let url_request = AuthorizationUrlRequest {
-                redirect_uri: provider.redirect_uri.clone(),
-                state: issued.secrets.state.clone(),
-                nonce: issued.secrets.nonce.clone(),
-                pkce_challenge: issued.secrets.pkce_challenge.clone(),
-                scopes: provider.scopes.clone(),
-            };
-            provider
-                .adapter
-                .authorization_url(&provider.config, &url_request)?
-        };
-
-        let set_cookie = self
-            .login_cookie
-            .render_set_cookie(&login_state_id.0, request.cookie_max_age_secs);
-        let proof = LoginCorrelationProof {
-            login_state_id: login_state_id.clone(),
-            nonce: issued.secrets.nonce.clone(),
-            pkce_verifier: issued.secrets.pkce_verifier.clone(),
-        };
-        let set_proof_cookie = self
-            .login_proof_cookie
-            .render_set_cookie(&proof.encode()?, request.cookie_max_age_secs);
-
-        self.record_audit(AuthAuditEvent::LoginStarted {
-            provider_key: request.provider_key,
-            login_state_id,
-            at: request.created_at,
-        });
-
-        Ok(StartLoginOutcome {
-            redirect_url: redirect.url,
-            set_cookie,
-            set_proof_cookie,
-            return_to,
-        })
+        self.start_oauth_flow(request, None)
     }
 
     /// `GET /v1/auth/callback/{provider}`: verify the challenge, exchange the
@@ -920,6 +826,18 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             .return_to
             .clone()
             .unwrap_or_else(|| self.return_to.default_return_to().to_owned());
+        let link_target = match consumed.link_account_id {
+            Some(target_account_id) => {
+                let live_session = self.verify_link_session(
+                    &request.cookie_header,
+                    &target_account_id,
+                    &request.provider_key,
+                    &request.now,
+                )?;
+                Some((target_account_id, live_session))
+            }
+            None => None,
+        };
 
         let claims = {
             let exchange_result = if let Some(ref reg) = dynamic_provider {
@@ -954,6 +872,17 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             }
         };
 
+        if let Some((target_account_id, live_session)) = link_target {
+            return self.complete_link_callback(
+                target_account_id,
+                live_session,
+                request.provider_key,
+                claims,
+                return_to,
+                request.now,
+            );
+        }
+
         let (account_id, external_identity_id, registered) =
             self.resolve_account(&request.provider_key, claims, &request.now)?;
 
@@ -980,7 +909,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
 
         Ok(CallbackOutcome {
             redirect_to: return_to,
-            set_session_cookie: established.set_cookie,
+            set_session_cookie: Some(established.set_cookie),
             clear_login_cookie: self.login_cookie.render_clear_cookie(),
             clear_login_proof_cookie: self.login_proof_cookie.render_clear_cookie(),
             session: established.view,

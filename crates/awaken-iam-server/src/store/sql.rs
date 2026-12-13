@@ -861,7 +861,8 @@ impl<B: SqlConn> LoginFlowRepository for SqlStore<B> {
         let sql = format!(
             "INSERT INTO {t} \
              (id, provider_key, state_hash, nonce_hash, pkce_verifier_hash, return_to, \
-             created_at, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_at, expires_at, consumed_at, link_account_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             t = self.table("login_flows")
         );
         self.backend.execute(
@@ -876,6 +877,7 @@ impl<B: SqlConn> LoginFlowRepository for SqlStore<B> {
                 p(state.created_at.0),
                 p(state.expires_at.0),
                 state.consumed_at.map(|t| t.0),
+                state.link_account_id.map(|id| id.0),
             ],
         )?;
         Ok(())
@@ -884,7 +886,7 @@ impl<B: SqlConn> LoginFlowRepository for SqlStore<B> {
     fn get(&self, id: &OAuthLoginStateId) -> RepositoryResult<Option<OAuthLoginState>> {
         let sql = format!(
             "SELECT id, provider_key, state_hash, nonce_hash, pkce_verifier_hash, return_to, \
-             created_at, expires_at, consumed_at FROM {} WHERE id = ?",
+             created_at, expires_at, consumed_at, link_account_id FROM {} WHERE id = ?",
             self.table("login_flows")
         );
         let rows = self.backend.query(&sql, &[p(id.0.clone())])?;

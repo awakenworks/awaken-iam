@@ -136,8 +136,8 @@ pub use auth_api::{
     DELEGATED_TOKEN_MAX_LIFETIME_SECS, DownstreamAuthorizeOutcome, DownstreamAuthorizeRequest,
     ExchangedAccessToken, IssueTokenGrant, LinkIdentity, LogoutOutcome, MintAccessToken,
     ProviderRegistration, RedeemAuthorizationCode, RefreshGrant, ReturnToDecision, ReturnToPolicy,
-    RevokeOutcome, RevokeToken, RevokeTokenHint, StartLogin, StartLoginOutcome, TokenGrant,
-    UnlinkIdentity,
+    RevokeOutcome, RevokeToken, RevokeTokenHint, StartLinkIdentity, StartLogin, StartLoginOutcome,
+    TokenGrant, UnlinkIdentity,
 };
 pub use auth_types::{
     AuthFailureReason, ExternalLoginResolution, PrincipalResolutionFailure, ProviderSummary,
@@ -161,7 +161,7 @@ pub use local_setup::{
 pub use oauth_client_admin::{IssuedClientSecret, OAuthClientAdminApi, OAuthClientEvent};
 pub use op_http::{
     OpRouterOptions, ProviderLoginRouteOwner, SharedAuthApi, jwks_router, op_router,
-    op_router_with_options, validate_login_ui_url,
+    op_router_with_options, validate_login_ui_url, verify_cookie_csrf,
 };
 pub use op_id_token::{
     ID_TOKEN_TYP, IdTokenError, MintIdToken, OidcIdTokenClaims, mint_id_token, verify_id_token,

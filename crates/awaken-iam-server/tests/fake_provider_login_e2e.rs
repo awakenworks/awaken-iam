@@ -228,7 +228,12 @@ fn login_cookie_header(outcome: &StartLoginOutcome) -> String {
 /// Replay the session cookie the callback established, as the browser would.
 fn session_cookie_header(outcome: &CallbackOutcome) -> String {
     let token = SessionCookieConfig::default()
-        .extract_token(&outcome.set_session_cookie)
+        .extract_token(
+            outcome
+                .set_session_cookie
+                .as_deref()
+                .expect("session set-cookie"),
+        )
         .expect("session cookie");
     format!("{DEFAULT_SESSION_COOKIE_NAME}={token}")
 }
@@ -369,6 +374,8 @@ fn fake_provider_login_loop_closes_session_and_authorize_path() {
     assert!(
         outcome
             .set_session_cookie
+            .as_deref()
+            .expect("session set-cookie")
             .contains(DEFAULT_SESSION_COOKIE_NAME)
     );
     assert!(outcome.clear_login_cookie.contains("; Max-Age=0"));

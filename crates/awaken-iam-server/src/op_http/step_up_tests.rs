@@ -72,7 +72,7 @@ fn router_with_session(login_at: i64) -> (Router, SharedAuthApi, String) {
             ProviderLoginRouteOwner::Iam,
         ),
         shared,
-        first(&completed.set_session_cookie),
+        first(completed.set_session_cookie.as_deref().unwrap()),
     )
 }
 

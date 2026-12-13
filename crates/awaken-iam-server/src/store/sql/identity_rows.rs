@@ -61,6 +61,7 @@ pub(super) fn decode_login_flow(row: &SqlRow) -> RepositoryResult<OAuthLoginStat
         created_at: Timestamp(req(row, 6, "login_flow.created_at")?),
         expires_at: Timestamp(req(row, 7, "login_flow.expires_at")?),
         consumed_at: opt(row, 8).map(Timestamp),
+        link_account_id: opt(row, 9).map(AccountId),
     })
 }
 

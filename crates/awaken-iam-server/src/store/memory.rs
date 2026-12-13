@@ -993,6 +993,7 @@ mod tests {
             created_at: ts("2026-06-19T00:00:00Z"),
             expires_at: ts("2026-06-19T00:10:00Z"),
             consumed_at: None,
+            link_account_id: None,
         };
         store.start(flow.clone()).unwrap();
         assert!(matches!(
@@ -1300,6 +1301,7 @@ mod tests {
             created_at: ts("2026-06-19T00:00:00Z"),
             expires_at: ts("2026-06-19T00:10:00Z"),
             consumed_at: None,
+            link_account_id: None,
         };
         store.start(flow).unwrap();
         assert!(

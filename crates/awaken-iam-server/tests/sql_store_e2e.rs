@@ -422,6 +422,7 @@ fn exercise_every_repository<B: SqlConn>(store: &SqlStore<B>) {
         created_at: ts("2026-06-19T00:00:00Z"),
         expires_at: ts("2026-06-19T00:10:00Z"),
         consumed_at: None,
+        link_account_id: None,
     };
     store.start(flow.clone()).unwrap();
     assert!(matches!(
@@ -435,6 +436,33 @@ fn exercise_every_repository<B: SqlConn>(store: &SqlStore<B>) {
             .return_to
             .as_deref(),
         Some("/after")
+    );
+    assert_eq!(
+        LoginFlowRepository::get(store, &OAuthLoginStateId("l1".into()))
+            .unwrap()
+            .unwrap()
+            .link_account_id,
+        None
+    );
+    let link_flow = OAuthLoginState {
+        id: OAuthLoginStateId("l_link".into()),
+        provider_key: IdentityProviderKey("github".into()),
+        state_hash: "state_link".into(),
+        nonce_hash: None,
+        pkce_verifier_hash: None,
+        return_to: Some("/settings/identities".into()),
+        created_at: ts("2026-06-19T00:00:00Z"),
+        expires_at: ts("2026-06-19T00:10:00Z"),
+        consumed_at: None,
+        link_account_id: Some(AccountId("a1".into())),
+    };
+    store.start(link_flow).unwrap();
+    assert_eq!(
+        LoginFlowRepository::get(store, &OAuthLoginStateId("l_link".into()))
+            .unwrap()
+            .unwrap()
+            .link_account_id,
+        Some(AccountId("a1".into()))
     );
     store
         .mark_consumed(&OAuthLoginStateId("l1".into()), ts("2026-06-19T00:05:00Z"))
