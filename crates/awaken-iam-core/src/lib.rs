@@ -122,13 +122,14 @@ pub use refresh_token::{
     RotateRefreshToken, parse_presented_refresh_token,
 };
 pub use repositories::{
-    AccountIdentityRepository, AccountRepository, ApiTokenOwnerRepository, ApiTokenRepository,
-    AuditEvent, AuditSink, AuthCodeRepository, AuthorizationProfileRepository, DirectoryRepository,
-    ExternalIdentityRepository, GrantRepository, GroupRepository, InvitationRepository,
-    LoginFlowRepository, OAuthClientRepository, OrgPrivacyRepository, OrgRepository,
-    PlanRepository, RepositoryError, RepositoryResult, ResourceModelRepository,
-    RoleBindingRepository, RoleRepository, SessionRepository, external_identity_id_hint,
-    seed_roles,
+    AccessTokenRevocationRepository, AccountIdentityRepository, AccountRepository,
+    ApiTokenOwnerRepository, ApiTokenRepository, AuditEvent, AuditSink, AuthCodeRepository,
+    AuthorizationProfileRepository, DirectoryRepository, ExternalIdentityRepository,
+    GrantRepository, GroupRepository, InvitationRepository, LoginFlowRepository,
+    OAuthClientRepository, OrgPrivacyRepository, OrgRepository, PlanRepository,
+    RefreshTokenRepository, RefreshTokenRotation, RepositoryError, RepositoryResult,
+    ResourceModelRepository, RoleBindingRepository, RoleRepository, SessionRepository,
+    external_identity_id_hint, seed_roles,
 };
 pub use resource_model::{ResourceEdge, ResourceModel, ResourceTypeDef};
 pub use scope_path::{

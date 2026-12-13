@@ -17,8 +17,9 @@ use awaken_iam_contract::{
     Account, AccountId, ApiToken, ApiTokenId, ApiTokenPrefix, AuthorizationProfile,
     DirectoryNodeId, ExternalIdentity, ExternalIdentityId, ExternalIdentityKey, NamespaceId,
     OAuthLoginState, OAuthLoginStateId, OrgId, PrincipalRef, ProductSpacePlacement,
-    ProductSpacePlacementStatus, ProductSpaceRef, ProfileLifecycle, ResourceId, ResourceType,
-    Session, SessionId, Timestamp, WorkspaceId, WorkspaceOrgEdge,
+    ProductSpacePlacementStatus, ProductSpaceRef, ProfileLifecycle, RefreshToken,
+    RefreshTokenChainId, RefreshTokenId, ResourceId, ResourceType, Session, SessionId, Timestamp,
+    WorkspaceId, WorkspaceOrgEdge,
 };
 
 use crate::oauth_provider::StoredAuthorizationCode;
@@ -177,6 +178,106 @@ pub trait AuthCodeRepository: Send + Sync {
     /// Atomically consume the code only when it is unconsumed and expires after
     /// `now`; returns `false` for absent, consumed, or expired records.
     fn consume_if_live(&self, code_hash: &str, now: &Timestamp) -> RepositoryResult<bool>;
+}
+
+/// Outcome of an atomic refresh-token rotation attempt against a
+/// [`RefreshTokenRepository`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshTokenRotation {
+    /// The presented live token was retired and `successor` was persisted under
+    /// the same chain in one atomic transaction.
+    Rotated {
+        /// Id of the retired predecessor token.
+        retired_token_id: RefreshTokenId,
+        /// Newly persisted successor token row.
+        successor: Box<RefreshToken>,
+    },
+    /// Unknown hash or revoked chain; callers fail closed identically.
+    Invalid,
+    /// Presented token was already retired; the entire chain was revoked as a
+    /// theft signal.
+    ReuseDetected {
+        /// Chain revoked in response to the replay.
+        chain_id: RefreshTokenChainId,
+        /// Number of tokens in the chain that are now revoked.
+        revoked_count: usize,
+    },
+    /// Presented token was neither revoked nor retired, but expired at `now`.
+    Expired {
+        /// Expired refresh-token id.
+        id: RefreshTokenId,
+    },
+}
+
+/// Persistence for rotated [`RefreshToken`] chains (`iam.identity`).
+///
+/// Only the SHA-256 hash of each opaque token is stored; cleartext credentials
+/// never cross the persistence boundary. Rotation and reuse-detection chain
+/// revocation execute atomically so concurrent replicas cannot mint two
+/// successors from one token.
+pub trait RefreshTokenRepository: Send + Sync {
+    /// Persist a freshly minted token, failing closed on a duplicate id or hash.
+    fn create(&self, token: RefreshToken) -> RepositoryResult<()>;
+    /// Resolve a token by id without checking liveness.
+    fn get(&self, id: &RefreshTokenId) -> RepositoryResult<Option<RefreshToken>>;
+    /// Resolve a token by its SHA-256 hash without checking liveness.
+    fn get_by_hash(&self, token_hash: &str) -> RepositoryResult<Option<RefreshToken>>;
+    /// List every token in a chain, ordered by `(created_at, id)`.
+    fn list_chain(&self, chain_id: &RefreshTokenChainId) -> RepositoryResult<Vec<RefreshToken>>;
+    /// Atomically retire the presented live token and persist its successor, or
+    /// detect replay of a retired token and revoke the entire chain.
+    fn rotate_if_live(
+        &self,
+        presented_hash: &str,
+        successor_id: RefreshTokenId,
+        successor_hash: String,
+        now: Timestamp,
+        expires_at: Timestamp,
+    ) -> RepositoryResult<RefreshTokenRotation>;
+    /// Idempotently revoke every unrevoked token in `chain_id`, returning the
+    /// number of tokens newly revoked.
+    fn revoke_chain(
+        &self,
+        chain_id: &RefreshTokenChainId,
+        now: &Timestamp,
+    ) -> RepositoryResult<usize>;
+    /// Idempotently revoke every unrevoked token belonging to `account_id`,
+    /// returning the number of tokens newly revoked.
+    fn revoke_for_account(
+        &self,
+        account_id: &AccountId,
+        now: &Timestamp,
+    ) -> RepositoryResult<usize>;
+    /// Idempotently revoke every unrevoked token belonging to `account_id`
+    /// whose login lineage contains `amr_method`, returning the number of
+    /// tokens newly revoked.
+    fn revoke_for_account_with_amr(
+        &self,
+        account_id: &AccountId,
+        amr_method: &str,
+        now: &Timestamp,
+    ) -> RepositoryResult<usize>;
+    /// Evict every refresh-token chain whose tokens have all expired at or
+    /// before `now`, returning the number of removed token rows.
+    fn prune_expired(&self, now: &Timestamp) -> RepositoryResult<usize>;
+}
+
+/// Persistence for individually revoked access-token `jti` entries (`iam.identity`).
+pub trait AccessTokenRevocationRepository: Send + Sync {
+    /// Record `jti` as revoked until `expires_at_unix_secs` (or unbounded when
+    /// `None`). Idempotent; never shortens an existing longer or unbounded
+    /// revocation. Returns whether `jti` was newly inserted.
+    fn revoke(
+        &self,
+        jti: &str,
+        expires_at_unix_secs: Option<i64>,
+        revoked_at: &Timestamp,
+    ) -> RepositoryResult<bool>;
+    /// Whether `jti` has been revoked.
+    fn is_revoked(&self, jti: &str) -> RepositoryResult<bool>;
+    /// Evict revocations whose recorded expiry is at or before `now_unix_secs`,
+    /// returning the number of removed entries. Unbounded entries are retained.
+    fn prune_expired(&self, now_unix_secs: i64) -> RepositoryResult<usize>;
 }
 
 // ---------------------------------------------------------------------------

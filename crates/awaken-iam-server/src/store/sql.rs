@@ -52,6 +52,7 @@ mod privacy;
 mod profiles;
 mod projections;
 mod provisioning;
+mod refresh_tokens;
 mod registered_resource;
 mod signing_keys;
 mod token_mutations;
@@ -736,22 +737,25 @@ impl<B: SqlConn> AccountIdentityRepository for SqlStore<B> {
                 key.provider_key.0, key.subject.0
             )));
         }
-        let table = self.table("external_identities");
+        let ext_table = self.table("external_identities");
+        let pwd_table = self.table("local_password_credentials");
         let affected = self.backend.execute(
             &format!(
-                "DELETE FROM {table} WHERE provider_key = ? AND subject = ? AND account_id = ? \
-                 AND (SELECT COUNT(*) FROM {table} WHERE account_id = ?) > 1"
+                "DELETE FROM {ext_table} WHERE provider_key = ? AND subject = ? AND account_id = ? \
+                 AND ((SELECT COUNT(*) FROM {ext_table} WHERE account_id = ?) > 1 \
+                      OR EXISTS (SELECT 1 FROM {pwd_table} WHERE account_id = ?))"
             ),
             &[
                 p(key.provider_key.0.clone()),
                 p(key.subject.0.clone()),
                 p(account_id.0.clone()),
                 p(account_id.0.clone()),
+                p(account_id.0.clone()),
             ],
         )?;
         if affected == 0 {
             return Err(RepositoryError::Conflict(format!(
-                "account {} must retain one external identity",
+                "account {} must retain at least one sign-in method",
                 account_id.0
             )));
         }

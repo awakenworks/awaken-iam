@@ -280,7 +280,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let now = request.now;
         let result = self.admit_and_mint(request).await;
         match &result {
-            Ok((issued, claims)) => self.audit.push(AuthAuditEvent::AccessTokenExchanged {
+            Ok((issued, claims)) => self.record_audit(AuthAuditEvent::AccessTokenExchanged {
                 client_id,
                 subject: claims.sub.clone(),
                 actor: issued.act.as_ref().map(|actor| actor.sub.clone()),
@@ -290,13 +290,11 @@ impl<E: EntropySource + Clone> AuthApi<E> {
                 subject_jti: claims.subject_jti.clone(),
                 at: now,
             }),
-            Err(reason) => self
-                .audit
-                .push(AuthAuditEvent::AccessTokenExchangeRejected {
-                    client_id,
-                    reason: *reason,
-                    at: now,
-                }),
+            Err(reason) => self.record_audit(AuthAuditEvent::AccessTokenExchangeRejected {
+                client_id,
+                reason: *reason,
+                at: now,
+            }),
         }
         result.map(|(issued, _)| issued)
     }

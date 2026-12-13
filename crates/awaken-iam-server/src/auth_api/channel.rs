@@ -82,7 +82,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let result = self
             .admit_channel(client_id, client_secret, assertion, now)
             .await;
-        self.audit.push(AuthAuditEvent::ChannelAuthentication {
+        self.record_audit(AuthAuditEvent::ChannelAuthentication {
             accepted: result.is_ok(),
             at: crate::clock::timestamp(u64::try_from(now).unwrap_or(0)),
         });
@@ -191,7 +191,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         // A namespaced, message-bound proof reference. Never log the assertion.
         use sha2::{Digest, Sha256};
         let evidence_id = format!("channel:{:x}", Sha256::digest(assertion.as_bytes()));
-        if self.access_revocations.is_revoked(&evidence_id) {
+        if self.is_access_token_revoked(&evidence_id) {
             return Err(Rejected);
         }
         let scope = format!("channel.message:{}", claims.body_sha256);

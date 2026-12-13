@@ -36,6 +36,7 @@ mod groups;
 mod login_policy;
 mod privacy;
 mod profiles;
+mod refresh_tokens;
 use privacy::{edge_admission, ensure_admitted, invitation_admission, provision_admission};
 mod support;
 use support::{checked_lock, external_key, json_key};
@@ -63,6 +64,8 @@ struct Identity {
     org_login_policies: BTreeMap<String, awaken_iam_contract::OrganizationLoginPolicy>,
     org_verified_domains: BTreeMap<String, String>,
     tenant_idp_connections: BTreeMap<(String, String), awaken_iam_core::TenantIdpConnection>,
+    refresh_tokens: BTreeMap<String, awaken_iam_contract::RefreshToken>,
+    access_revocations: BTreeMap<String, Option<i64>>,
 }
 
 #[derive(Clone)]
@@ -196,9 +199,10 @@ impl AccountIdentityRepository for InMemoryStore {
             .values()
             .filter(|candidate| &candidate.account_id == account_id)
             .count();
-        if linked <= 1 {
+        let has_local_password = guard.local_passwords.contains_key(&account_id.0);
+        if linked <= 1 && !has_local_password {
             return Err(RepositoryError::Conflict(format!(
-                "account {} must retain one external identity",
+                "account {} must retain at least one sign-in method",
                 account_id.0
             )));
         }

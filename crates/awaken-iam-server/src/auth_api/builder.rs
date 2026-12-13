@@ -55,15 +55,19 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             login_proof_cookie,
             tokens,
             refresh_tokens: RefreshTokenDirectory::new(),
+            refresh_token_repo: None,
             refresh_minter: RefreshTokenMinter::new(entropy.clone()),
             access_revocations: AccessTokenRevocations::new(),
+            access_revocation_repo: None,
             trusted_issuers: TrustedIssuerRegistry::new(),
             iam_issuer: String::new(),
             oauth_provider: OAuthAuthorizationServer::new(
                 OAuthClientRegistry::new(),
                 entropy.clone(),
             ),
-            audit: crate::BoundedLog::new(crate::DEFAULT_IN_MEMORY_EVENT_LIMIT),
+            audit: crate::BoundedLog::new(durability::DEFAULT_AUTH_AUDIT_BUFFER_LIMIT),
+            audit_sink: None,
+            platform_allow_local_password: true,
             ids: entropy,
         }
     }
@@ -198,6 +202,44 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         repository: Arc<dyn OrganizationLoginPolicyRepository>,
     ) -> Self {
         self.org_login_policies = Some(repository);
+        self
+    }
+
+    /// Attach a durable refresh-token repository so issuance, rotation,
+    /// reuse-detection chain revocation, and RFC 7009 revocations survive
+    /// restarts and synchronize across replicas.
+    pub fn with_refresh_token_repository(
+        mut self,
+        repository: Arc<dyn RefreshTokenRepository>,
+    ) -> Self {
+        self.refresh_token_repo = Some(repository);
+        self
+    }
+
+    /// Attach a durable access-token `jti` revocation repository so RFC 7009
+    /// access-token revocations survive restarts and synchronize across
+    /// replicas.
+    pub fn with_access_token_revocation_repository(
+        mut self,
+        repository: Arc<dyn AccessTokenRevocationRepository>,
+    ) -> Self {
+        self.access_revocation_repo = Some(repository);
+        self
+    }
+
+    /// Attach a durable [`AuditSink`] so every [`AuthAuditEvent`] is persisted
+    /// to the shared audit log in addition to the bounded in-memory ring.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    /// Configure whether platform-wide local password authentication is
+    /// permitted (mirrors `IAM_ALLOW_LOCAL_PASSWORD`). When `false`, refresh
+    /// rotation rejects password-authenticated (`amr: ["pwd"]`) chains
+    /// fail-closed.
+    pub fn with_platform_allow_local_password(mut self, allow: bool) -> Self {
+        self.platform_allow_local_password = allow;
         self
     }
 }

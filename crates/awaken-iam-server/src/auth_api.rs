@@ -75,15 +75,15 @@ use awaken_iam_contract::{
     UserInfo,
 };
 use awaken_iam_core::{
-    AccountIdentityRepository, AccountRepository, AuthCodeRepository, AuthorizationUrlRequest,
-    AuthorizedGrant, BeginLogin, CallbackExchange, EntropySource, EstablishSession,
-    ExternalIdentityRepository, IamError, IdentityProviderAdapter, LocalPasswordRepository,
-    LoginAttempt, LoginFlowRepository, MintRefreshToken, OAuthAuthorizationServer,
-    OAuthChallengeService, OAuthClientRegistry, OAuthClientRepository, OAuthProviderError,
-    OrganizationLoginPolicyRepository, OsEntropy, ProviderError, RefreshTokenDirectory,
-    RefreshTokenMinter, RegisteredClient, RepositoryError, RotateRefreshToken, SessionRepository,
-    parse_presented_refresh_token, session_authentication_with_local_password,
-    session_satisfies_org_policy,
+    AccessTokenRevocationRepository, AccountIdentityRepository, AccountRepository, AuditSink,
+    AuthCodeRepository, AuthorizationUrlRequest, AuthorizedGrant, BeginLogin, CallbackExchange,
+    EntropySource, EstablishSession, ExternalIdentityRepository, IamError, IdentityProviderAdapter,
+    LocalPasswordRepository, LoginAttempt, LoginFlowRepository, MintRefreshToken,
+    OAuthAuthorizationServer, OAuthChallengeService, OAuthClientRegistry, OAuthClientRepository,
+    OAuthProviderError, OrganizationLoginPolicyRepository, OsEntropy, ProviderError,
+    RefreshTokenDirectory, RefreshTokenMinter, RefreshTokenRepository, RegisteredClient,
+    RepositoryError, SessionRepository, parse_presented_refresh_token,
+    session_authentication_with_local_password, session_satisfies_org_policy,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -93,6 +93,8 @@ mod builder;
 mod channel;
 pub use channel::{ChannelAuthenticationError, ChannelVerifier};
 mod delegation;
+mod durability;
+pub use durability::DEFAULT_AUTH_AUDIT_BUFFER_LIMIT;
 mod personal;
 mod token_requests;
 pub use token_requests::{
@@ -653,12 +655,16 @@ pub struct AuthApi<E: EntropySource + Clone = OsEntropy> {
     login_proof_cookie: SessionCookieConfig,
     tokens: AccessTokenAuthority,
     refresh_tokens: RefreshTokenDirectory,
+    refresh_token_repo: Option<Arc<dyn RefreshTokenRepository>>,
     refresh_minter: RefreshTokenMinter<E>,
     access_revocations: AccessTokenRevocations,
+    access_revocation_repo: Option<Arc<dyn AccessTokenRevocationRepository>>,
     trusted_issuers: TrustedIssuerRegistry,
     iam_issuer: String,
     oauth_provider: OAuthAuthorizationServer<E>,
     audit: crate::BoundedLog<AuthAuditEvent>,
+    audit_sink: Option<Arc<dyn AuditSink>>,
+    platform_allow_local_password: bool,
     ids: E,
 }
 
@@ -710,10 +716,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// expired) and expired access-token revocations. Returns `(refresh_removed,
     /// access_revocations_removed)`.
     pub fn prune_expired_tokens(&mut self, now: &Timestamp, now_unix_secs: i64) -> (usize, usize) {
-        (
-            self.refresh_tokens.prune_expired(now),
-            self.access_revocations.prune_expired(now_unix_secs),
-        )
+        self.prune_expired_tokens_inner(now, now_unix_secs)
     }
 
     /// `GET /v1/auth/providers`: list providers currently enabled for login.
@@ -761,7 +764,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         if return_to.was_rejected()
             && let Some(rejected) = request.return_to.clone()
         {
-            self.audit.push(AuthAuditEvent::ReturnToRejected {
+            self.record_audit(AuthAuditEvent::ReturnToRejected {
                 provider_key: request.provider_key.clone(),
                 rejected,
                 at: request.created_at.clone(),
@@ -819,7 +822,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             .login_proof_cookie
             .render_set_cookie(&proof.encode()?, request.cookie_max_age_secs);
 
-        self.audit.push(AuthAuditEvent::LoginStarted {
+        self.record_audit(AuthAuditEvent::LoginStarted {
             provider_key: request.provider_key,
             login_state_id,
             at: request.created_at,
@@ -966,7 +969,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             request.session_cookie_max_age_secs,
         )?;
 
-        self.audit.push(AuthAuditEvent::LoginSucceeded {
+        self.record_audit(AuthAuditEvent::LoginSucceeded {
             provider_key: request.provider_key,
             account_id,
             session_id,
@@ -1006,7 +1009,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     ) -> Result<ExternalLoginResolution, AuthApiError> {
         let (account_id, external_identity_id, registered) =
             self.resolve_account(&provider_key, claims, &now)?;
-        self.audit.push(AuthAuditEvent::MiniProgramLoginSucceeded {
+        self.record_audit(AuthAuditEvent::MiniProgramLoginSucceeded {
             provider_key,
             account_id: account_id.clone(),
             external_identity_id: external_identity_id.clone(),
@@ -1046,7 +1049,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         {
             Ok(view) => view.account_id,
             Err(_) => {
-                self.audit.push(AuthAuditEvent::PrincipalResolutionFailed {
+                self.record_audit(AuthAuditEvent::PrincipalResolutionFailed {
                     reason: PrincipalResolutionFailure::Unauthenticated,
                     at: now,
                 });
@@ -1057,14 +1060,14 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         match self.require_active_account(&account_id) {
             Ok(()) => {
                 let principal = PrincipalRef::Account { account_id };
-                self.audit.push(AuthAuditEvent::PrincipalResolved {
+                self.record_audit(AuthAuditEvent::PrincipalResolved {
                     principal: principal.clone(),
                     at: now,
                 });
                 Ok(principal)
             }
             Err(AuthApiError::AccountDisabled) => {
-                self.audit.push(AuthAuditEvent::PrincipalResolutionFailed {
+                self.record_audit(AuthAuditEvent::PrincipalResolutionFailed {
                     reason: PrincipalResolutionFailure::AccountDisabled,
                     at: now,
                 });
@@ -1163,7 +1166,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
                     verified.subject,
                 ),
                 Err(err) => {
-                    self.audit.push(AuthAuditEvent::WorkloadIdentityRejected {
+                    self.record_audit(AuthAuditEvent::WorkloadIdentityRejected {
                         reason: err.clone(),
                         at: request.now,
                     });
@@ -1186,7 +1189,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             Ok(token) => token,
             Err(err) => {
                 let err = TokenExchangeError::from(err);
-                self.audit.push(AuthAuditEvent::WorkloadIdentityRejected {
+                self.record_audit(AuthAuditEvent::WorkloadIdentityRejected {
                     reason: err.clone(),
                     at: request.now,
                 });
@@ -1197,7 +1200,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let principal = PrincipalRef::Service {
             service_id: service_id.clone(),
         };
-        self.audit.push(AuthAuditEvent::WorkloadIdentityFederated {
+        self.record_audit(AuthAuditEvent::WorkloadIdentityFederated {
             issuer,
             subject,
             principal: principal.clone(),
@@ -1244,7 +1247,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
 
     /// Whether an access-token `jti` has been revoked.
     pub fn is_access_token_revoked(&self, jti: &str) -> bool {
-        self.access_revocations.is_revoked(jti)
+        self.is_access_token_revoked_inner(jti)
     }
 
     /// Verify a presented access token against the published JWKS **and** the
@@ -1255,11 +1258,11 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// [`AccessTokenError::Revoked`]. Stateless verifiers that only hold the JWKS
     /// can still revoke by mirroring the denylist.
     pub fn verify_access_token(&self, token: &str) -> Result<AccessTokenClaims, AccessTokenError> {
-        crate::access_token::verify_active_access_token(
-            token,
-            &self.tokens.jwks(),
-            &self.access_revocations,
-        )
+        let claims = crate::access_token::verify_access_token(token, &self.tokens.jwks())?;
+        if self.is_access_token_revoked(&claims.jti) {
+            return Err(AccessTokenError::Revoked(claims.jti));
+        }
+        Ok(claims)
     }
 
     /// [`verify_access_token`](Self::verify_access_token) that also returns
@@ -1269,7 +1272,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         token: &str,
     ) -> Result<crate::DelegatedAccessTokenClaims, AccessTokenError> {
         let verified = crate::verify_delegated_access_token(token, &self.tokens.jwks())?;
-        if self.access_revocations.is_revoked(&verified.claims.jti) {
+        if self.is_access_token_revoked(&verified.claims.jti) {
             return Err(AccessTokenError::Revoked(verified.claims.jti));
         }
         Ok(verified)
@@ -1285,25 +1288,19 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: IssueTokenGrant,
     ) -> Result<TokenGrant, AuthApiError> {
-        if self.refresh_tokens.len() >= 256 {
-            self.refresh_tokens.prune_expired(&request.now);
-        }
         let chain_id = RefreshTokenChainId(self.mint_id("rtc"));
         let refresh_token_id = RefreshTokenId(self.mint_id("rt"));
-        let issued = self.refresh_minter.issue(
-            &mut self.refresh_tokens,
-            MintRefreshToken {
-                id: refresh_token_id.clone(),
-                chain_id: chain_id.clone(),
-                account_id: request.account_id.clone(),
-                subject: request.subject.clone(),
-                audience: request.audience.clone(),
-                scope: request.scopes.clone(),
-                created_at: request.now.clone(),
-                expires_at: request.refresh_expires_at,
-                authentication: request.authentication.clone(),
-            },
-        )?;
+        let issued = self.issue_refresh_token(MintRefreshToken {
+            id: refresh_token_id.clone(),
+            chain_id: chain_id.clone(),
+            account_id: request.account_id.clone(),
+            subject: request.subject.clone(),
+            audience: request.audience.clone(),
+            scope: request.scopes.clone(),
+            created_at: request.now.clone(),
+            expires_at: request.refresh_expires_at,
+            authentication: request.authentication.clone(),
+        })?;
 
         let (access_token, jti) = self
             .mint_access_with_jti(
@@ -1317,7 +1314,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             )
             .await?;
 
-        self.audit.push(AuthAuditEvent::RefreshTokenIssued {
+        self.record_audit(AuthAuditEvent::RefreshTokenIssued {
             account_id: request.account_id,
             chain_id,
             refresh_token_id,
@@ -1344,50 +1341,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: RefreshGrant,
     ) -> Result<TokenGrant, AuthApiError> {
-        if self.refresh_tokens.len() >= 256 {
-            self.refresh_tokens.prune_expired(&request.now);
-        }
         let successor_id = RefreshTokenId(self.mint_id("rt"));
-        let rotated = match self.refresh_minter.rotate(
-            &mut self.refresh_tokens,
-            RotateRefreshToken {
-                presented: request.presented_refresh_token.clone(),
-                successor_id: successor_id.clone(),
-                now: request.now.clone(),
-                expires_at: request.refresh_expires_at,
-            },
-        ) {
-            Ok(rotated) => rotated,
-            Err(IamError::RefreshTokenReuseDetected { chain_id }) => {
-                // The chain was revoked inside `rotate`; surface the theft signal.
-                let revoked_count = self
-                    .refresh_tokens
-                    .chain(&chain_id)
-                    .iter()
-                    .filter(|token| token.is_revoked())
-                    .count();
-                self.audit.push(AuthAuditEvent::RefreshTokenReuseDetected {
-                    chain_id: chain_id.clone(),
-                    at: request.now.clone(),
-                });
-                self.audit.push(AuthAuditEvent::RefreshChainRevoked {
-                    chain_id: chain_id.clone(),
-                    revoked_count,
-                    at: request.now,
-                });
-                return Err(AuthApiError::Login(IamError::RefreshTokenReuseDetected {
-                    chain_id,
-                }));
-            }
-            Err(err) => return Err(AuthApiError::Login(err)),
-        };
-
-        // The presented (now retired) token is still in the directory; resolve
-        // its id from the presented secret's hash for the audit record.
-        let retired_token_id = parse_presented_refresh_token(&request.presented_refresh_token)
-            .map(awaken_iam_core::hash_session_token)
-            .and_then(|hash| self.refresh_tokens.id_by_hash(&hash).cloned())
-            .unwrap_or_else(|| RefreshTokenId(String::new()));
+        let (rotated, retired_token_id) =
+            self.rotate_refresh_token_inner(&request, successor_id.clone())?;
 
         let token = &rotated.token;
         let (access_token, jti) = self
@@ -1403,7 +1359,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             )
             .await?;
 
-        self.audit.push(AuthAuditEvent::RefreshTokenRotated {
+        self.record_audit(AuthAuditEvent::RefreshTokenRotated {
             account_id: token.account_id.clone(),
             chain_id: token.chain_id.clone(),
             retired_token_id,
@@ -1431,10 +1387,15 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     ) -> Result<TokenGrant, AuthApiError> {
         self.oauth_provider
             .authenticate_client(client_id, client_secret)?;
-        let token_matches_client = parse_presented_refresh_token(&request.presented_refresh_token)
-            .map(awaken_iam_core::hash_session_token)
-            .and_then(|hash| self.refresh_tokens.token_by_hash(&hash))
-            .is_some_and(|token| token.audience == client_id);
+        let token_matches_client =
+            match parse_presented_refresh_token(&request.presented_refresh_token)
+                .map(awaken_iam_core::hash_session_token)
+            {
+                Some(hash) => self
+                    .lookup_refresh_token_by_hash(&hash)?
+                    .is_some_and(|token| token.audience == client_id),
+                None => false,
+            };
         if !token_matches_client {
             return Err(AuthApiError::OAuthProvider(
                 OAuthProviderError::InvalidGrant,
@@ -1454,56 +1415,15 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     pub fn revoke_token(&mut self, request: RevokeToken) -> RevokeOutcome {
         let revoked = match request.token_type_hint {
             Some(RevokeTokenHint::AccessToken) => {
-                self.revoke_access(&request.token, &request.now)
-                    || self.revoke_refresh(&request.token, &request.now)
+                self.revoke_access_inner(&request.token, &request.now)
+                    || self.revoke_refresh_inner(&request.token, &request.now)
             }
             _ => {
-                self.revoke_refresh(&request.token, &request.now)
-                    || self.revoke_access(&request.token, &request.now)
+                self.revoke_refresh_inner(&request.token, &request.now)
+                    || self.revoke_access_inner(&request.token, &request.now)
             }
         };
         RevokeOutcome { revoked }
-    }
-
-    /// Revoke a presented refresh token's chain. Returns whether a chain matched.
-    fn revoke_refresh(&mut self, token: &str, now: &Timestamp) -> bool {
-        let Some(secret) = parse_presented_refresh_token(token) else {
-            return false;
-        };
-        let hash = awaken_iam_core::hash_session_token(secret);
-        let Some(chain_id) = self
-            .refresh_tokens
-            .token_by_hash(&hash)
-            .map(|token| token.chain_id.clone())
-        else {
-            return false;
-        };
-        let revoked_count = self.refresh_tokens.revoke_chain(&chain_id, now);
-        self.audit.push(AuthAuditEvent::RefreshChainRevoked {
-            chain_id,
-            revoked_count,
-            at: now.clone(),
-        });
-        true
-    }
-
-    /// Revoke a presented access token by `jti`. Returns whether the token
-    /// verified and is now revoked (idempotent on a repeat revoke).
-    fn revoke_access(&mut self, token: &str, now: &Timestamp) -> bool {
-        let jwks = self.tokens.jwks();
-        let Ok(claims) = crate::access_token::verify_access_token(token, &jwks) else {
-            return false;
-        };
-        if let Some(now_secs) = awaken_iam_core::canonical_unix_seconds(now) {
-            self.access_revocations.prune_expired(now_secs);
-        }
-        self.access_revocations
-            .revoke_until(claims.jti.clone(), claims.exp);
-        self.audit.push(AuthAuditEvent::AccessTokenRevoked {
-            jti: claims.jti,
-            at: now.clone(),
-        });
-        true
     }
 
     /// `GET /v1/oauth/authorize`: issue a single-use authorization code to a
@@ -1588,7 +1508,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             issued.state.as_deref(),
         );
 
-        self.audit.push(AuthAuditEvent::DownstreamCodeIssued {
+        self.record_audit(AuthAuditEvent::DownstreamCodeIssued {
             client_id: request.authorization.client_id,
             account_id,
             at: request.now,
@@ -1624,14 +1544,14 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         )?)
     }
 
-    /// Revoke all in-memory refresh tokens for `account_id` (e.g. on password
-    /// rotation or policy enforcement).
+    /// Revoke all refresh tokens for `account_id` (e.g. on password rotation or
+    /// policy enforcement).
     pub fn revoke_refresh_tokens_for_account(
         &mut self,
         account_id: &AccountId,
         now: &Timestamp,
     ) -> usize {
-        self.refresh_tokens.revoke_for_account(account_id, now)
+        self.revoke_refresh_tokens_for_account_inner(account_id, now)
     }
 
     /// `POST /v1/oauth/token` (`authorization_code` grant): redeem a code for a
@@ -1671,25 +1591,19 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             },
         )
         .await?;
-        if self.refresh_tokens.len() >= 256 {
-            self.refresh_tokens.prune_expired(&request.now);
-        }
         let chain_id = RefreshTokenChainId(self.mint_id("rtc"));
         let refresh_token_id = RefreshTokenId(self.mint_id("rt"));
-        let issued = self.refresh_minter.issue(
-            &mut self.refresh_tokens,
-            MintRefreshToken {
-                id: refresh_token_id.clone(),
-                chain_id: chain_id.clone(),
-                account_id: account_id.clone(),
-                subject: account_id.0.clone(),
-                audience: audience.clone(),
-                scope: scopes.clone(),
-                created_at: request.now.clone(),
-                expires_at: request.refresh_expires_at,
-                authentication: authentication.clone(),
-            },
-        )?;
+        let issued = self.issue_refresh_token(MintRefreshToken {
+            id: refresh_token_id.clone(),
+            chain_id: chain_id.clone(),
+            account_id: account_id.clone(),
+            subject: account_id.0.clone(),
+            audience: audience.clone(),
+            scope: scopes.clone(),
+            created_at: request.now.clone(),
+            expires_at: request.refresh_expires_at,
+            authentication: authentication.clone(),
+        })?;
 
         let (access_token, jti) = self
             .mint_access_with_jti(
@@ -1703,13 +1617,13 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             )
             .await?;
 
-        self.audit.push(AuthAuditEvent::RefreshTokenIssued {
+        self.record_audit(AuthAuditEvent::RefreshTokenIssued {
             account_id: account_id.clone(),
             chain_id,
             refresh_token_id,
             at: request.now.clone(),
         });
-        self.audit.push(AuthAuditEvent::DownstreamCodeRedeemed {
+        self.record_audit(AuthAuditEvent::DownstreamCodeRedeemed {
             client_id: request.redemption.client_id,
             account_id,
             access_token_jti: jti.clone(),
@@ -1824,7 +1738,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let session_id = self.sessions.session_id_for_token(&token)?;
         let clear_session_cookie = self.sessions.logout(&token, now.clone())?;
         if let Some(session_id) = session_id {
-            self.audit.push(AuthAuditEvent::LoggedOut {
+            self.record_audit(AuthAuditEvent::LoggedOut {
                 session_id,
                 at: now,
             });
@@ -1870,7 +1784,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             }));
         }
         self.external_identities.link(identity.clone())?;
-        self.audit.push(AuthAuditEvent::IdentityLinked {
+        self.record_audit(AuthAuditEvent::IdentityLinked {
             account_id: request.account_id,
             external_identity_id,
             provider_key: request.provider_key,
@@ -1898,7 +1812,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             Some(false) => Err(AuthApiError::IdentityAccountMismatch),
             Some(true) => {
                 self.identity_commands.unlink(&key, &request.account_id)?;
-                self.audit.push(AuthAuditEvent::IdentityUnlinked {
+                self.record_audit(AuthAuditEvent::IdentityUnlinked {
                     account_id: request.account_id,
                     provider_key: request.provider_key,
                     subject: request.subject,
@@ -1977,7 +1891,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         reason: AuthFailureReason,
         at: &Timestamp,
     ) {
-        self.audit.push(AuthAuditEvent::LoginFailed {
+        self.record_audit(AuthAuditEvent::LoginFailed {
             provider_key: provider_key.clone(),
             reason,
             at: at.clone(),

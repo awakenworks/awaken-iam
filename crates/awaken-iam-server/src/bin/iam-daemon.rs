@@ -44,10 +44,10 @@ use std::sync::{Arc, Mutex};
 
 use awaken_iam_contract::{IdentityProviderKey, ProductId};
 use awaken_iam_core::{
-    AccountIdentityRepository, AccountRepository, AuthCodeRepository, EntropySource,
-    ExternalIdentityRepository, LocalPasswordRepository, LoginFlowRepository,
-    OAuthClientRepository, OrganizationLoginPolicyRepository, OsEntropy, SecretEnvelopeCipher,
-    SessionRepository,
+    AccessTokenRevocationRepository, AccountIdentityRepository, AccountRepository, AuditSink,
+    AuthCodeRepository, EntropySource, ExternalIdentityRepository, LocalPasswordRepository,
+    LoginFlowRepository, OAuthClientRepository, OrganizationLoginPolicyRepository, OsEntropy,
+    RefreshTokenRepository, SecretEnvelopeCipher, SessionRepository,
 };
 use awaken_iam_server::{
     AdminAuthPolicy, Aes256GcmEnvelopeCipher, AuthApi, AuthzApi, DEFAULT_PROFILE_BODY_LIMIT,
@@ -143,6 +143,16 @@ async fn serve<B: SqlConn + Clone + 'static>(
     let oauth_codes: Arc<dyn AuthCodeRepository> = profile_store.clone();
     let local_passwords: Arc<dyn LocalPasswordRepository> = profile_store.clone();
     let org_login_policies: Arc<dyn OrganizationLoginPolicyRepository> = profile_store.clone();
+    let refresh_tokens: Arc<dyn RefreshTokenRepository> = profile_store.clone();
+    let access_revocations: Arc<dyn AccessTokenRevocationRepository> = profile_store.clone();
+    let audit_sink: Arc<dyn AuditSink> = profile_store.clone();
+    let platform_allow_local_password = matches!(
+        std::env::var("IAM_ALLOW_LOCAL_PASSWORD")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
     let envelope_cipher: Arc<dyn SecretEnvelopeCipher> =
         match std::env::var("IAM_SECRET_ENVELOPE_KEY")
             .ok()
@@ -180,6 +190,10 @@ async fn serve<B: SqlConn + Clone + 'static>(
         .with_oauth_repositories(oauth_clients, oauth_codes)
         .with_local_password_repository(local_passwords)
         .with_org_login_policy_repository(org_login_policies)
+        .with_refresh_token_repository(refresh_tokens)
+        .with_access_token_revocation_repository(access_revocations)
+        .with_audit_sink(audit_sink)
+        .with_platform_allow_local_password(platform_allow_local_password)
         .with_dynamic_provider_resolver(dynamic_idp_resolver);
     auth = auth.with_channel_groups(profile_store.clone());
     if let Ok(path) = std::env::var("IAM_CHANNEL_VERIFIERS_FILE") {
@@ -236,13 +250,7 @@ async fn serve<B: SqlConn + Clone + 'static>(
         .with_profile_body_limit(profile_body_limit),
     ));
     let mut tenant_auth_config = TenantAuthConfig::new(issuer.clone());
-    tenant_auth_config.platform_allow_local_password = matches!(
-        std::env::var("IAM_ALLOW_LOCAL_PASSWORD")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes")
-    );
+    tenant_auth_config.platform_allow_local_password = platform_allow_local_password;
     let router = daemon_router(state.clone())
         .merge(awaken_iam_server::personal_delegation_router(
             auth.clone(),

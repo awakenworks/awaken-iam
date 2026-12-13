@@ -105,14 +105,13 @@ impl<E: EntropySource> RefreshTokenMinter<E> {
         Self { entropy }
     }
 
-    /// Issue the first refresh token of a new chain and persist its hash.
+    /// Prepare a freshly minted refresh token row and its one-time cleartext
+    /// credential without persisting it yet.
     ///
-    /// Fails with [`IamError::InvalidRefreshTokenWindow`] when the window is not
-    /// forward-going, or the duplicate errors from [`RefreshTokenDirectory::create`]
-    /// when the id or hash is reused.
-    pub fn issue(
+    /// Fails with [`IamError::InvalidRefreshTokenWindow`] when `expires_at` is
+    /// not strictly after `created_at`.
+    pub fn prepare_issue(
         &mut self,
-        directory: &mut RefreshTokenDirectory,
         request: MintRefreshToken,
     ) -> Result<IssuedRefreshToken, IamError> {
         if request.expires_at.0 <= request.created_at.0 {
@@ -133,11 +132,32 @@ impl<E: EntropySource> RefreshTokenMinter<E> {
             revoked_at: None,
             authentication: request.authentication,
         };
-        directory.create(token.clone())?;
         Ok(IssuedRefreshToken {
             token,
             secret: render_token(&secret),
         })
+    }
+
+    /// Draw a fresh opaque refresh-token credential as `(rendered_cleartext, token_hash)`.
+    pub fn mint_credential(&mut self) -> (String, String) {
+        let secret = self.random_secret();
+        let hash = hash_secret(&secret);
+        (render_token(&secret), hash)
+    }
+
+    /// Issue the first refresh token of a new chain and persist its hash.
+    ///
+    /// Fails with [`IamError::InvalidRefreshTokenWindow`] when the window is not
+    /// forward-going, or the duplicate errors from [`RefreshTokenDirectory::create`]
+    /// when the id or hash is reused.
+    pub fn issue(
+        &mut self,
+        directory: &mut RefreshTokenDirectory,
+        request: MintRefreshToken,
+    ) -> Result<IssuedRefreshToken, IamError> {
+        let issued = self.prepare_issue(request)?;
+        directory.create(issued.token.clone())?;
+        Ok(issued)
     }
 
     /// Rotate a presented refresh token: retire it and issue a successor under
@@ -337,6 +357,29 @@ impl RefreshTokenDirectory {
         let mut revoked = 0;
         for token in self.by_id.values_mut() {
             if &token.account_id == account_id && token.revoked_at.is_none() {
+                token.revoked_at = Some(now.clone());
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
+    /// Revoke every unrevoked refresh token belonging to `account_id` whose
+    /// login lineage includes `amr_method` (e.g. `AMR_PASSWORD`). Returns the
+    /// number newly revoked.
+    pub fn revoke_for_account_with_amr(
+        &mut self,
+        account_id: &AccountId,
+        amr_method: &str,
+        now: &Timestamp,
+    ) -> usize {
+        let mut revoked = 0;
+        for token in self.by_id.values_mut() {
+            let has_amr = token
+                .authentication
+                .as_ref()
+                .is_some_and(|auth| auth.amr.iter().any(|method| method == amr_method));
+            if &token.account_id == account_id && has_amr && token.revoked_at.is_none() {
                 token.revoked_at = Some(now.clone());
                 revoked += 1;
             }

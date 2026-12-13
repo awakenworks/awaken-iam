@@ -135,6 +135,11 @@ pub fn bundles() -> Vec<MigrationBundle> {
                     "local password credentials, org login policies, tenant IdP connections, and client login policy",
                     IDENTITY_0010,
                 ),
+                (
+                    11,
+                    "durable refresh tokens and access-token jti revocations",
+                    IDENTITY_0011,
+                ),
             ],
         ),
         bundle(
@@ -465,6 +470,34 @@ CREATE TABLE {prefix}_envelope_keys (\
  key_material TEXT NOT NULL, \
  created_at TEXT NOT NULL);\n\
 ALTER TABLE {prefix}_oauth_clients ADD COLUMN login_policy {json};";
+
+// Durable rotated refresh-token chains and individually revoked access-token
+// `jti` entries so restarts and multi-replica deployments preserve refresh
+// rotation, reuse-detection chain revocation, and RFC 7009 revocations.
+const IDENTITY_0011: &str = "\
+CREATE TABLE {prefix}_refresh_tokens (\
+ id TEXT PRIMARY KEY, \
+ chain_id TEXT NOT NULL, \
+ account_id TEXT NOT NULL, \
+ token_hash TEXT NOT NULL UNIQUE, \
+ subject TEXT NOT NULL, \
+ audience TEXT NOT NULL, \
+ scope {json} NOT NULL, \
+ created_at TEXT NOT NULL, \
+ expires_at TEXT NOT NULL, \
+ rotated_at TEXT, \
+ revoked_at TEXT, \
+ authentication {json});\n\
+CREATE INDEX {prefix}_refresh_tokens_chain_idx \
+ ON {prefix}_refresh_tokens (chain_id);\n\
+CREATE INDEX {prefix}_refresh_tokens_account_idx \
+ ON {prefix}_refresh_tokens (account_id);\n\
+CREATE TABLE {prefix}_access_token_revocations (\
+ jti TEXT PRIMARY KEY, \
+ expires_at_unix_secs BIGINT, \
+ revoked_at TEXT NOT NULL);\n\
+CREATE INDEX {prefix}_access_token_revocations_expiry_idx \
+ ON {prefix}_access_token_revocations (expires_at_unix_secs);";
 
 // --- iam.authz DDL ---------------------------------------------------------
 //
