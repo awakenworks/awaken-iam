@@ -161,7 +161,7 @@ pub use local_setup::{
 pub use oauth_client_admin::{IssuedClientSecret, OAuthClientAdminApi, OAuthClientEvent};
 pub use op_http::{
     OpRouterOptions, ProviderLoginRouteOwner, SharedAuthApi, jwks_router, op_router,
-    op_router_with_options, validate_login_ui_url, verify_cookie_csrf,
+    op_router_with_options, validate_login_ui_url, verify_cookie_csrf, verify_cookie_csrf_strict,
 };
 pub use op_id_token::{
     ID_TOKEN_TYP, IdTokenError, MintIdToken, OidcIdTokenClaims, mint_id_token, verify_id_token,

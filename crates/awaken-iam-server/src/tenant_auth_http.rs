@@ -236,119 +236,6 @@ fn csrf_origin_mismatch_response(message: &'static str) -> Response {
         .into_response()
 }
 
-fn parse_web_origin(raw: &str) -> Option<url::Origin> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    match parsed.origin() {
-        origin @ url::Origin::Tuple(..) => Some(origin),
-        url::Origin::Opaque(_) => None,
-    }
-}
-
-fn parse_strict_origin_header(raw: &str) -> Option<url::Origin> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    let (_, rest) = trimmed.split_once("://")?;
-    if rest.contains('/') {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    match parsed.origin() {
-        origin @ url::Origin::Tuple(..) => Some(origin),
-        url::Origin::Opaque(_) => None,
-    }
-}
-
-/// Fail-closed same-origin CSRF guard for cookie-authenticated mutations.
-///
-/// Rules:
-/// - If `Sec-Fetch-Site` is present, every value must be `same-origin`.
-/// - If `Origin` is present, it must exact-match the issuer origin (rejecting
-///   `null`, malformed origins, and multiple `Origin` headers).
-/// - Else if `Referer` is present, its origin must exact-match the issuer origin.
-/// - Otherwise reject with `403 {"error":"csrf_origin_mismatch","message":"..."}`.
-#[allow(clippy::result_large_err)]
-fn verify_same_origin_cookie_mutation(headers: &HeaderMap, issuer: &str) -> Result<(), Response> {
-    for value in headers.get_all("sec-fetch-site") {
-        let Ok(raw) = value.to_str() else {
-            return Err(csrf_origin_mismatch_response(
-                "invalid Sec-Fetch-Site header for cookie-authenticated mutation",
-            ));
-        };
-        if !raw.trim().eq_ignore_ascii_case("same-origin") {
-            return Err(csrf_origin_mismatch_response(
-                "cross-site Sec-Fetch-Site rejected for cookie-authenticated mutation",
-            ));
-        }
-    }
-
-    let Some(issuer_origin) = parse_web_origin(issuer) else {
-        return Err(csrf_origin_mismatch_response(
-            "issuer origin is unavailable for same-origin verification",
-        ));
-    };
-
-    let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
-    if !origins.is_empty() {
-        if origins.len() > 1 {
-            return Err(csrf_origin_mismatch_response(
-                "multiple Origin headers rejected for cookie-authenticated mutation",
-            ));
-        }
-        let Some(origin) = origins[0]
-            .to_str()
-            .ok()
-            .and_then(parse_strict_origin_header)
-        else {
-            return Err(csrf_origin_mismatch_response(
-                "invalid Origin header for cookie-authenticated mutation",
-            ));
-        };
-        if origin != issuer_origin {
-            return Err(csrf_origin_mismatch_response(
-                "Origin does not match IAM issuer origin",
-            ));
-        }
-        return Ok(());
-    }
-
-    let referers: Vec<&HeaderValue> = headers.get_all(header::REFERER).iter().collect();
-    if !referers.is_empty() {
-        if referers.len() > 1 {
-            return Err(csrf_origin_mismatch_response(
-                "multiple Referer headers rejected for cookie-authenticated mutation",
-            ));
-        }
-        let Some(referer_origin) = referers[0].to_str().ok().and_then(parse_web_origin) else {
-            return Err(csrf_origin_mismatch_response(
-                "invalid Referer header for cookie-authenticated mutation",
-            ));
-        };
-        if referer_origin != issuer_origin {
-            return Err(csrf_origin_mismatch_response(
-                "Referer origin does not match IAM issuer origin",
-            ));
-        }
-        return Ok(());
-    }
-
-    Err(csrf_origin_mismatch_response(
-        "same-origin Origin or Referer header is required for cookie-authenticated mutation",
-    ))
-}
-
 /// Resolve every `AccountId` associated with `org_id` across direct role
 /// bindings, grants (direct or via group), group ownership, workspace/resource
 /// descendants in the `ScopeGraph`, and org ownership.
@@ -733,8 +620,10 @@ async fn local_password_change<S>(
 where
     S: LocalPasswordRepository + AuditSink,
 {
-    if let Err(resp) = verify_same_origin_cookie_mutation(&headers, &state.config.issuer) {
-        return resp;
+    if crate::op_http::verify_cookie_csrf_strict(&headers, &state.config.issuer).is_err() {
+        return csrf_origin_mismatch_response(
+            "same-origin Origin or Referer header matching the IAM issuer is required",
+        );
     }
     let cookie_header = headers
         .get(header::COOKIE)

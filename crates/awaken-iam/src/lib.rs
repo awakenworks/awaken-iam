@@ -91,7 +91,7 @@ pub use awaken_iam_server::{
     TrustedIssuerRegistry, UnlinkIdentity, WorkloadBinding, attenuate, bundles, me_router,
     mint_capability, op_router_with_options, postgres_migrated_store, sqlite_in_memory_store,
     sqlite_migrated_store, tenant_auth_router, validate_login_ui_url, verify_capability,
-    verify_cookie_csrf,
+    verify_cookie_csrf, verify_cookie_csrf_strict,
 };
 
 #[cfg(test)]

@@ -1,29 +1,65 @@
-//! Same-origin CSRF guard for cookie-authenticated mutating HTTP routes.
+//! Single authoritative same-origin CSRF guard for cookie-authenticated
+//! mutating HTTP routes.
 //!
 //! Enforces defense-in-depth alongside `SameSite=Lax` browser session cookies:
 //! - If `Sec-Fetch-Site` is present, every value must be `"same-origin"`
 //!   (case-insensitive, trimmed).
-//! - If `Origin` is present, every value must parse as a valid URL whose
-//!   canonical `(scheme, host, port)` origin matches `issuer`.
-//! - Otherwise, if `Referer` is present, every value must parse as a valid URL
-//!   whose canonical `(scheme, host, port)` origin matches `issuer`.
-//! - If none of `Sec-Fetch-Site`, `Origin`, or `Referer` is present (direct
-//!   non-browser API or test clients), the request is permitted.
+//! - If `Origin` is present, there must be at most one value, it must be a
+//!   strict origin (`scheme://host[:port]` with no path, query, fragment, or
+//!   userinfo, and not `"null"`), and it must exact-match `issuer`'s origin.
+//! - Otherwise, if `Referer` is present, there must be at most one value and
+//!   its canonical `(scheme, host, port)` origin must exact-match `issuer`.
+//! - [`verify_cookie_csrf`] permits requests carrying none of `Sec-Fetch-Site`,
+//!   `Origin`, or `Referer` (direct non-browser API clients);
+//!   [`verify_cookie_csrf_strict`] additionally requires an explicit matching
+//!   `Origin` or `Referer` header (used for credential-rotation mutations).
 
-use axum::http::{HeaderMap, StatusCode, header};
-use url::Url;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use url::{Origin, Url};
 
 const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
 
-/// Verify that browser-supplied fetch metadata and origin headers on a
-/// cookie-authenticated mutating request match the canonical `issuer` origin.
-pub fn verify_cookie_csrf(headers: &HeaderMap, issuer: &str) -> Result<(), StatusCode> {
-    let issuer_origin = Url::parse(issuer)
-        .map_err(|_| StatusCode::FORBIDDEN)?
-        .origin();
-    if !issuer_origin.is_tuple() {
-        return Err(StatusCode::FORBIDDEN);
+fn parse_web_origin(raw: &str) -> Option<Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
     }
+    let parsed = Url::parse(trimmed).ok()?;
+    match parsed.origin() {
+        origin @ Origin::Tuple(..) => Some(origin),
+        Origin::Opaque(_) => None,
+    }
+}
+
+fn parse_strict_origin_header(raw: &str) -> Option<Origin> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (_, rest) = trimmed.split_once("://")?;
+    if rest.contains('/') {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    match parsed.origin() {
+        origin @ Origin::Tuple(..) => Some(origin),
+        Origin::Opaque(_) => None,
+    }
+}
+
+fn verify_cookie_csrf_inner(
+    headers: &HeaderMap,
+    issuer: &str,
+    require_origin_or_referer: bool,
+) -> Result<(), StatusCode> {
+    let issuer_origin = parse_web_origin(issuer).ok_or(StatusCode::FORBIDDEN)?;
 
     for value in headers.get_all(SEC_FETCH_SITE_HEADER) {
         let raw = value.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
@@ -32,29 +68,48 @@ pub fn verify_cookie_csrf(headers: &HeaderMap, issuer: &str) -> Result<(), Statu
         }
     }
 
-    let mut saw_origin = false;
-    for value in headers.get_all(header::ORIGIN) {
-        saw_origin = true;
-        let raw = value.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
-        let parsed = Url::parse(raw).map_err(|_| StatusCode::FORBIDDEN)?;
-        let origin = parsed.origin();
-        if !origin.is_tuple() || origin != issuer_origin {
+    let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
+    if !origins.is_empty() {
+        if origins.len() > 1 {
             return Err(StatusCode::FORBIDDEN);
         }
-    }
-
-    if !saw_origin {
-        for value in headers.get_all(header::REFERER) {
-            let raw = value.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
-            let parsed = Url::parse(raw).map_err(|_| StatusCode::FORBIDDEN)?;
-            let origin = parsed.origin();
-            if !origin.is_tuple() || origin != issuer_origin {
-                return Err(StatusCode::FORBIDDEN);
-            }
+        let raw = origins[0].to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let origin = parse_strict_origin_header(raw).ok_or(StatusCode::FORBIDDEN)?;
+        if origin != issuer_origin {
+            return Err(StatusCode::FORBIDDEN);
         }
+        return Ok(());
     }
 
+    let referers: Vec<&HeaderValue> = headers.get_all(header::REFERER).iter().collect();
+    if !referers.is_empty() {
+        if referers.len() > 1 {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let raw = referers[0].to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let origin = parse_web_origin(raw).ok_or(StatusCode::FORBIDDEN)?;
+        if origin != issuer_origin {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return Ok(());
+    }
+
+    if require_origin_or_referer {
+        return Err(StatusCode::FORBIDDEN);
+    }
     Ok(())
+}
+
+/// Verify that any browser-supplied fetch metadata and origin headers on a
+/// cookie-authenticated mutating request match the canonical `issuer` origin.
+pub fn verify_cookie_csrf(headers: &HeaderMap, issuer: &str) -> Result<(), StatusCode> {
+    verify_cookie_csrf_inner(headers, issuer, false)
+}
+
+/// Fail-closed variant of [`verify_cookie_csrf`] that additionally requires an
+/// explicit matching `Origin` or `Referer` header.
+pub fn verify_cookie_csrf_strict(headers: &HeaderMap, issuer: &str) -> Result<(), StatusCode> {
+    verify_cookie_csrf_inner(headers, issuer, true)
 }
 
 #[cfg(test)]
@@ -171,5 +226,48 @@ mod tests {
             verify_cookie_csrf(&HeaderMap::new(), "data:text/plain,hello"),
             Err(StatusCode::FORBIDDEN)
         );
+    }
+
+    #[test]
+    fn strict_mode_and_multi_or_path_origin_headers_fail_closed() {
+        // Strict mode rejects missing Origin/Referer, accepts exact same-origin.
+        assert_eq!(
+            verify_cookie_csrf_strict(&HeaderMap::new(), ISSUER),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let ok_origin = headers_with(&[("origin", ISSUER)]);
+        assert_eq!(verify_cookie_csrf_strict(&ok_origin, ISSUER), Ok(()));
+
+        // Multiple Origin or Referer headers and path-bearing Origin headers fail closed.
+        for (label, pairs) in [
+            ("multi origin", vec![("origin", ISSUER), ("origin", ISSUER)]),
+            (
+                "multi referer",
+                vec![
+                    ("referer", "https://iam.example.test:8443/a"),
+                    ("referer", "https://iam.example.test:8443/b"),
+                ],
+            ),
+            (
+                "origin with trailing slash",
+                vec![("origin", "https://iam.example.test:8443/")],
+            ),
+            (
+                "origin with path",
+                vec![("origin", "https://iam.example.test:8443/v1")],
+            ),
+        ] {
+            let headers = headers_with(&pairs);
+            assert_eq!(
+                verify_cookie_csrf(&headers, ISSUER),
+                Err(StatusCode::FORBIDDEN),
+                "expected 403 for {label}"
+            );
+            assert_eq!(
+                verify_cookie_csrf_strict(&headers, ISSUER),
+                Err(StatusCode::FORBIDDEN),
+                "expected strict 403 for {label}"
+            );
+        }
     }
 }

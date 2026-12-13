@@ -88,11 +88,18 @@ impl TenantAuthTransport for HttpAuthzTransport {
         session_cookie: &str,
         request: &ChangeLocalPasswordRequest,
     ) -> Result<LocalPasswordStatusView, RemoteError> {
-        // Self-service password rotation uses the caller's live session cookie only.
+        // Self-service password rotation uses the caller's live session cookie
+        // plus the explicit IAM origin required by the server's strict CSRF guard.
+        let url = self.url("/v1/auth/local-password/change");
+        let origin = reqwest::Url::parse(&url)
+            .map_err(|error| RemoteError::new(format!("invalid IAM URL: {error}")))?
+            .origin()
+            .ascii_serialization();
         let response = self
             .client
-            .post(self.url("/v1/auth/local-password/change"))
+            .post(url)
             .header(reqwest::header::COOKIE, session_cookie)
+            .header(reqwest::header::ORIGIN, origin)
             .json(request)
             .send()
             .map_err(|error| RemoteError::new(format!("request failed: {error}")))?;
@@ -405,6 +412,13 @@ mod tests {
             requests[2]
                 .to_ascii_lowercase()
                 .contains(&format!("cookie: {}", session_cookie.to_ascii_lowercase()))
+        );
+        assert!(
+            requests[2]
+                .to_ascii_lowercase()
+                .contains(&format!("origin: {}", server.addr.to_ascii_lowercase())),
+            "change_local_password must send matching Origin header for strict CSRF guard: {}",
+            requests[2]
         );
         let (_, body0) = requests[0].split_once("\r\n\r\n").unwrap();
         assert_eq!(

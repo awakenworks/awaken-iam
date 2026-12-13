@@ -18,7 +18,7 @@ mod session_routes;
 #[cfg(test)]
 mod step_up_tests;
 
-pub use csrf::verify_cookie_csrf;
+pub use csrf::{verify_cookie_csrf, verify_cookie_csrf_strict};
 pub use login_page::{OpRouterOptions, validate_login_ui_url};
 
 use crate::{

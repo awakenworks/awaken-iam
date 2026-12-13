@@ -854,3 +854,159 @@ async fn prune_expired_tokens_removes_only_expired_records_from_durable_sqlite()
         "live token must still rotate after GC: {rotated:?}"
     );
 }
+
+#[tokio::test]
+async fn remote_client_change_local_password_satisfies_live_strict_csrf_guard() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let store = Arc::new(sqlite_in_memory_store("sdk_change_pw_csrf_e2e").unwrap());
+    let cipher: Arc<dyn SecretEnvelopeCipher> =
+        Arc::new(Aes256GcmEnvelopeCipher::from_key_bytes([12u8; 32]).unwrap());
+    let resolver = Arc::new(TenantIdpResolver::new(
+        store.clone(),
+        cipher.clone(),
+        StubImTransport,
+        base_url.clone(),
+    ));
+    let mut auth = AuthApi::new()
+        .with_issuer(base_url.clone())
+        .with_session_cookie(SessionCookieConfig {
+            name: "awaken_session_sdk_e2e".into(),
+            secure: false,
+            ..SessionCookieConfig::default()
+        })
+        .with_identity_repositories(store.clone(), store.clone(), store.clone())
+        .with_login_repository(store.clone())
+        .with_session_repository(store.clone())
+        .with_oauth_repositories(store.clone(), store.clone())
+        .with_local_password_repository(store.clone())
+        .with_org_login_policy_repository(store.clone())
+        .with_refresh_token_repository(store.clone())
+        .with_access_token_revocation_repository(store.clone())
+        .with_audit_sink(store.clone())
+        .with_platform_allow_local_password(true)
+        .with_dynamic_provider_resolver(resolver);
+    let authority = auth.token_authority();
+    auth.set_access_token_authority(authority.clone());
+
+    let account_id = AccountId("acct_sdk_csrf".into());
+    AccountRepository::upsert(
+        store.as_ref(),
+        Account {
+            id: account_id.clone(),
+            status: AccountStatus::Active,
+            display_name: Some("SDK CSRF User".into()),
+            created_at: ts("2026-12-01T00:00:00Z"),
+            updated_at: ts("2026-12-01T00:00:00Z"),
+        },
+    )
+    .unwrap();
+
+    let admin_cred = synthetic(&["sdk", "adm", "cred", "2026"]);
+    let shared_auth: SharedAuthApi = Arc::new(tokio::sync::Mutex::new(auth));
+    let daemon = Arc::new(Mutex::new(
+        DaemonState::with_policy_store(
+            AuthzApi::new(),
+            AdminAuthPolicy::new([admin_cred.clone()]),
+            store.clone(),
+            (*store).clone(),
+            authority,
+        )
+        .unwrap(),
+    ));
+    let mut cfg = TenantAuthConfig::new(base_url.clone());
+    cfg.platform_allow_local_password = true;
+    let router = tenant_auth_router(shared_auth, daemon, store, cipher, cfg);
+
+    let server_task = tokio::spawn(async move {
+        let _ = awaken_iam_server::http::serve(listener, router).await;
+    });
+
+    let initial_pw = synthetic(&["SdkInit", "Pass", "2026"]);
+    let rotated_pw = synthetic(&["SdkNext", "Pass", "2027"]);
+    let base_for_sdk = base_url.clone();
+    let admin_for_sdk = admin_cred.clone();
+    let acct_for_sdk = account_id.clone();
+    let initial_for_sdk = initial_pw.clone();
+    let rotated_for_sdk = rotated_pw.clone();
+
+    let (status_view, login_after) = tokio::task::spawn_blocking(move || {
+        let transport = awaken_iam_client::HttpAuthzTransport::new(
+            awaken_iam_client::HttpTransportConfig::new(&base_for_sdk)
+                .with_service_token(admin_for_sdk),
+        )
+        .unwrap();
+        let client = awaken_iam_client::RemoteIamClient::new(transport);
+        client
+            .admin_set_local_password(
+                &acct_for_sdk,
+                &awaken_iam_contract::AdminSetLocalPasswordRequest {
+                    login_identifier: "sdk.csrf@acme.example".into(),
+                    password: initial_for_sdk.clone(),
+                    must_change_password: true,
+                },
+            )
+            .unwrap();
+
+        // Capture session cookie from real HTTP login response.
+        let http = reqwest::blocking::Client::new();
+        let login_res = http
+            .post(format!("{base_for_sdk}/v1/auth/local-password/login"))
+            .json(&awaken_iam_contract::LocalPasswordLoginRequest {
+                identifier: "sdk.csrf@acme.example".into(),
+                password: initial_for_sdk.clone(),
+                return_to: None,
+                org_id: None,
+                client_id: None,
+            })
+            .send()
+            .unwrap();
+        assert_eq!(login_res.status(), reqwest::StatusCode::OK);
+        let cookie = login_res
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Call RemoteIamClient::change_local_password against the real server!
+        // It must pass the strict CSRF guard via its Origin header and succeed.
+        let status = client
+            .change_local_password(
+                &cookie,
+                &awaken_iam_contract::ChangeLocalPasswordRequest {
+                    current_password: initial_for_sdk,
+                    new_password: rotated_for_sdk.clone(),
+                },
+            )
+            .unwrap();
+
+        // Confirm the rotated password works via SDK login.
+        let after = client
+            .local_password_login(&awaken_iam_contract::LocalPasswordLoginRequest {
+                identifier: "sdk.csrf@acme.example".into(),
+                password: rotated_for_sdk,
+                return_to: None,
+                org_id: None,
+                client_id: None,
+            })
+            .unwrap();
+
+        (status, after)
+    })
+    .await
+    .unwrap();
+
+    server_task.abort();
+    assert!(!status_view.must_change_password);
+    assert_eq!(
+        login_after.status,
+        awaken_iam_contract::LocalPasswordLoginStatus::Authenticated
+    );
+}
