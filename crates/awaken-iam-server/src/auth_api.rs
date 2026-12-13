@@ -70,17 +70,20 @@ use crate::{SessionCookieConfig, SessionGateway};
 use awaken_iam_contract::{
     Account, AccountId, AccountStatus, ExternalIdentity, ExternalIdentityClaims,
     ExternalIdentityId, ExternalSubject, IdentityProviderConfig, IdentityProviderKey, Jwks,
-    OAuthLoginStateId, OpenIdProviderMetadata, PrincipalRef, RefreshTokenChainId, RefreshTokenId,
-    RefreshTokenView, SessionId, SessionView, Timestamp, UserAuthentication, UserInfo,
+    OAuthLoginStateId, OpenIdProviderMetadata, OrgId, PrincipalRef, RefreshTokenChainId,
+    RefreshTokenId, RefreshTokenView, SessionId, SessionView, Timestamp, UserAuthentication,
+    UserInfo,
 };
 use awaken_iam_core::{
     AccountIdentityRepository, AccountRepository, AuthCodeRepository, AuthorizationUrlRequest,
     AuthorizedGrant, BeginLogin, CallbackExchange, EntropySource, EstablishSession,
-    ExternalIdentityRepository, IamError, IdentityProviderAdapter, LoginAttempt,
-    LoginFlowRepository, MintRefreshToken, OAuthAuthorizationServer, OAuthChallengeService,
-    OAuthClientRegistry, OAuthClientRepository, OAuthProviderError, OsEntropy, ProviderError,
-    RefreshTokenDirectory, RefreshTokenMinter, RegisteredClient, RepositoryError,
-    RotateRefreshToken, SessionRepository, parse_presented_refresh_token, session_authentication,
+    ExternalIdentityRepository, IamError, IdentityProviderAdapter, LocalPasswordRepository,
+    LoginAttempt, LoginFlowRepository, MintRefreshToken, OAuthAuthorizationServer,
+    OAuthChallengeService, OAuthClientRegistry, OAuthClientRepository, OAuthProviderError,
+    OrganizationLoginPolicyRepository, OsEntropy, ProviderError, RefreshTokenDirectory,
+    RefreshTokenMinter, RegisteredClient, RepositoryError, RotateRefreshToken, SessionRepository,
+    parse_presented_refresh_token, session_authentication_with_local_password,
+    session_satisfies_org_policy,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -626,12 +629,19 @@ pub enum AuthApiError {
     /// freshness requirement; the person must log in again.
     #[error("the session login is older than the request allows")]
     ReauthenticationRequired,
+    /// The signed-in local-password account must rotate its password before
+    /// downstream OAuth codes may be issued (ADR-0032).
+    #[error("account must change its local password before continuing")]
+    PasswordChangeRequired,
 }
 
 /// Browser-facing third-party auth API over the login session loop.
 pub struct AuthApi<E: EntropySource + Clone = OsEntropy> {
     channel_authentication: channel::ChannelAuthentication,
     providers: Vec<RegisteredProvider>,
+    dynamic_providers: Option<Arc<dyn crate::tenant_idp::DynamicProviderResolver>>,
+    local_passwords: Option<Arc<dyn LocalPasswordRepository>>,
+    org_login_policies: Option<Arc<dyn OrganizationLoginPolicyRepository>>,
     challenge: OAuthChallengeService<E>,
     login_flows: Arc<dyn LoginFlowRepository>,
     sessions: SessionGateway<E>,
@@ -722,8 +732,28 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// `GET /v1/auth/login/{provider}`: mint a challenge and build the provider
     /// authorization redirect plus its correlation cookie.
     pub fn start_login(&mut self, request: StartLogin) -> Result<StartLoginOutcome, AuthApiError> {
-        let index = self.provider_index(&request.provider_key)?;
-        if !self.providers[index].config.enabled {
+        let dynamic_provider = match self.provider_index(&request.provider_key) {
+            Ok(_) => None,
+            Err(AuthApiError::UnknownProvider(_)) => {
+                let Some(resolver) = self.dynamic_providers.as_ref() else {
+                    return Err(AuthApiError::UnknownProvider(request.provider_key));
+                };
+                match resolver.resolve(&request.provider_key)? {
+                    Some(reg) => Some(reg),
+                    None => return Err(AuthApiError::UnknownProvider(request.provider_key)),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        let (enabled, include_nonce, include_pkce) = if let Some(ref reg) = dynamic_provider {
+            (reg.config.enabled, reg.include_nonce, reg.include_pkce)
+        } else {
+            let index = self.provider_index(&request.provider_key)?;
+            let p = &self.providers[index];
+            (p.config.enabled, p.include_nonce, p.include_pkce)
+        };
+        if !enabled {
             return Err(AuthApiError::ProviderDisabled(request.provider_key));
         }
 
@@ -739,10 +769,6 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         }
 
         let login_state_id = OAuthLoginStateId(self.mint_id("login"));
-        let (include_nonce, include_pkce) = {
-            let provider = &self.providers[index];
-            (provider.include_nonce, provider.include_pkce)
-        };
 
         let issued = self.challenge.begin_login(
             self.login_flows.as_ref(),
@@ -757,17 +783,29 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             },
         )?;
 
-        let provider = &self.providers[index];
-        let url_request = AuthorizationUrlRequest {
-            redirect_uri: provider.redirect_uri.clone(),
-            state: issued.secrets.state.clone(),
-            nonce: issued.secrets.nonce.clone(),
-            pkce_challenge: issued.secrets.pkce_challenge.clone(),
-            scopes: provider.scopes.clone(),
+        let redirect = if let Some(ref reg) = dynamic_provider {
+            let url_request = AuthorizationUrlRequest {
+                redirect_uri: reg.redirect_uri.clone(),
+                state: issued.secrets.state.clone(),
+                nonce: issued.secrets.nonce.clone(),
+                pkce_challenge: issued.secrets.pkce_challenge.clone(),
+                scopes: reg.scopes.clone(),
+            };
+            reg.adapter.authorization_url(&reg.config, &url_request)?
+        } else {
+            let index = self.provider_index(&request.provider_key)?;
+            let provider = &self.providers[index];
+            let url_request = AuthorizationUrlRequest {
+                redirect_uri: provider.redirect_uri.clone(),
+                state: issued.secrets.state.clone(),
+                nonce: issued.secrets.nonce.clone(),
+                pkce_challenge: issued.secrets.pkce_challenge.clone(),
+                scopes: provider.scopes.clone(),
+            };
+            provider
+                .adapter
+                .authorization_url(&provider.config, &url_request)?
         };
-        let redirect = provider
-            .adapter
-            .authorization_url(&provider.config, &url_request)?;
 
         let set_cookie = self
             .login_cookie
@@ -802,7 +840,19 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: CallbackRequest,
     ) -> Result<CallbackOutcome, AuthApiError> {
-        let index = self.provider_index(&request.provider_key)?;
+        let dynamic_provider = match self.provider_index(&request.provider_key) {
+            Ok(_) => None,
+            Err(AuthApiError::UnknownProvider(_)) => {
+                let Some(resolver) = self.dynamic_providers.as_ref() else {
+                    return Err(AuthApiError::UnknownProvider(request.provider_key));
+                };
+                match resolver.resolve(&request.provider_key)? {
+                    Some(reg) => Some(reg),
+                    None => return Err(AuthApiError::UnknownProvider(request.provider_key)),
+                }
+            }
+            Err(err) => return Err(err),
+        };
 
         let login_state_id = match self.login_cookie.extract_token(&request.cookie_header) {
             Some(token) if !token.is_empty() => OAuthLoginStateId(token),
@@ -869,16 +919,26 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             .unwrap_or_else(|| self.return_to.default_return_to().to_owned());
 
         let claims = {
-            let provider = &self.providers[index];
-            let exchange = CallbackExchange {
-                redirect_uri: provider.redirect_uri.clone(),
-                code: request.code.clone(),
-                pkce_verifier: proof.pkce_verifier.clone(),
+            let exchange_result = if let Some(ref reg) = dynamic_provider {
+                let exchange = CallbackExchange {
+                    redirect_uri: reg.redirect_uri.clone(),
+                    code: request.code.clone(),
+                    pkce_verifier: proof.pkce_verifier.clone(),
+                };
+                reg.adapter.exchange_callback(&reg.config, &exchange)
+            } else {
+                let index = self.provider_index(&request.provider_key)?;
+                let provider = &self.providers[index];
+                let exchange = CallbackExchange {
+                    redirect_uri: provider.redirect_uri.clone(),
+                    code: request.code.clone(),
+                    pkce_verifier: proof.pkce_verifier.clone(),
+                };
+                provider
+                    .adapter
+                    .exchange_callback(&provider.config, &exchange)
             };
-            match provider
-                .adapter
-                .exchange_callback(&provider.config, &exchange)
-            {
+            match exchange_result {
                 Ok(claims) => claims,
                 Err(err) => {
                     self.record_failure(
@@ -1461,8 +1521,33 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         &mut self,
         request: DownstreamAuthorizeRequest,
     ) -> Result<DownstreamAuthorizeOutcome, AuthApiError> {
+        self.authorize_with_org(request, None)
+    }
+
+    /// `GET /v1/oauth/authorize` with an optional organization context
+    /// (`organization` query parameter or `client.login_policy.pinned_org_id`,
+    /// ADR-0032). Enforces `must_change_password` and `enforce_sso` (`amr`).
+    pub fn authorize_with_org(
+        &mut self,
+        request: DownstreamAuthorizeRequest,
+        requested_org: Option<&OrgId>,
+    ) -> Result<DownstreamAuthorizeOutcome, AuthApiError> {
         let view = self.current_session(&request.cookie_header, request.now.clone())?;
-        let authentication = session_authentication(&view);
+        let account_id = view.account_id.clone();
+
+        let local_cred = match self.local_passwords.as_ref() {
+            Some(repo) => repo.get_by_account(&account_id)?,
+            None => None,
+        };
+        if local_cred
+            .as_ref()
+            .is_some_and(|cred| cred.must_change_password)
+        {
+            return Err(AuthApiError::PasswordChangeRequired);
+        }
+
+        let authentication =
+            session_authentication_with_local_password(&view, local_cred.is_some());
         if let Some(after) = request.authenticated_after
             && authentication
                 .as_ref()
@@ -1470,7 +1555,24 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         {
             return Err(AuthApiError::ReauthenticationRequired);
         }
-        let account_id = view.account_id;
+
+        // Determine effective org context: client pin > explicit organization hint.
+        let pinned_org = self
+            .oauth_provider
+            .get_client(&request.authorization.client_id)?
+            .and_then(|client| client.login_policy.pinned_org_id);
+        let effective_org = pinned_org.as_ref().or(requested_org);
+        if let (Some(org_id), Some(policies)) = (effective_org, self.org_login_policies.as_ref())
+            && let Some(policy) = policies.get(org_id)?
+        {
+            let amr = authentication
+                .as_ref()
+                .map(|a| a.amr.as_slice())
+                .unwrap_or(&[]);
+            if !session_satisfies_org_policy(amr, &policy) {
+                return Err(AuthApiError::ReauthenticationRequired);
+            }
+        }
 
         let issued = self.oauth_provider.issue_authenticated_code(
             account_id.clone(),
@@ -1493,6 +1595,43 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         });
 
         Ok(DownstreamAuthorizeOutcome { redirect_to })
+    }
+
+    /// Resolve a requested `return_to` path against this API's allowlist policy.
+    pub fn resolve_return_to(&self, requested: Option<&str>) -> ReturnToDecision {
+        self.return_to.resolve(requested)
+    }
+
+    /// Establish a canonical IAM browser session after built-in local password
+    /// verification (ADR-0032).
+    pub fn establish_local_password_session(
+        &mut self,
+        account_id: AccountId,
+        now: Timestamp,
+        expires_at: Timestamp,
+        cookie_max_age_secs: Option<u64>,
+    ) -> Result<crate::EstablishedSession, AuthApiError> {
+        let session_id = SessionId(self.mint_id("sess"));
+        Ok(self.sessions.establish_session(
+            EstablishSession {
+                id: session_id,
+                account_id,
+                external_identity_id: None,
+                created_at: now,
+                expires_at,
+            },
+            cookie_max_age_secs,
+        )?)
+    }
+
+    /// Revoke all in-memory refresh tokens for `account_id` (e.g. on password
+    /// rotation or policy enforcement).
+    pub fn revoke_refresh_tokens_for_account(
+        &mut self,
+        account_id: &AccountId,
+        now: &Timestamp,
+    ) -> usize {
+        self.refresh_tokens.revoke_for_account(account_id, now)
     }
 
     /// `POST /v1/oauth/token` (`authorization_code` grant): redeem a code for a

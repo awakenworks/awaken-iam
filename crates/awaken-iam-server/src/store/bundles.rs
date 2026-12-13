@@ -130,6 +130,11 @@ pub fn bundles() -> Vec<MigrationBundle> {
                     "login evidence on downstream OAuth authorization codes",
                     IDENTITY_0009,
                 ),
+                (
+                    10,
+                    "local password credentials, org login policies, tenant IdP connections, and client login policy",
+                    IDENTITY_0010,
+                ),
             ],
         ),
         bundle(
@@ -405,6 +410,61 @@ CREATE TABLE {prefix}_signing_keys (\
 // issued before this step, and codes without a login, redeem without one.
 const IDENTITY_0009: &str = "\
 ALTER TABLE {prefix}_oauth_authorization_codes ADD COLUMN authentication {json};";
+
+// Built-in local password credentials, per-org login policy & verified domains,
+// dynamic tenant IdP connections (AEAD-encrypted secrets), durable envelope key,
+// and downstream client login policy (ADR-0032).
+const IDENTITY_0010: &str = "\
+CREATE TABLE {prefix}_local_password_credentials (\
+ account_id TEXT PRIMARY KEY, \
+ login_identifier TEXT NOT NULL UNIQUE, \
+ password_hash TEXT NOT NULL, \
+ must_change_password INTEGER NOT NULL DEFAULT 0, \
+ failed_attempts INTEGER NOT NULL DEFAULT 0, \
+ locked_until TEXT, \
+ password_updated_at TEXT NOT NULL, \
+ updated_at TEXT NOT NULL);\n\
+CREATE TABLE {prefix}_org_login_policies (\
+ org_id TEXT PRIMARY KEY, \
+ enforce_sso INTEGER NOT NULL DEFAULT 0, \
+ allow_local_password INTEGER NOT NULL DEFAULT 0, \
+ allow_platform_providers INTEGER NOT NULL DEFAULT 1, \
+ public_sso_discovery INTEGER NOT NULL DEFAULT 0, \
+ enabled_connection_ids {json} NOT NULL, \
+ default_connection_id TEXT, \
+ version BIGINT NOT NULL DEFAULT 1, \
+ updated_at TEXT NOT NULL);\n\
+CREATE TABLE {prefix}_org_verified_domains (\
+ domain TEXT PRIMARY KEY, \
+ org_id TEXT NOT NULL, \
+ verified_at TEXT NOT NULL);\n\
+CREATE INDEX {prefix}_org_verified_domains_org_idx \
+ ON {prefix}_org_verified_domains (org_id);\n\
+CREATE TABLE {prefix}_tenant_idp_connections (\
+ org_id TEXT NOT NULL, \
+ id TEXT NOT NULL, \
+ provider_key TEXT NOT NULL UNIQUE, \
+ kind TEXT NOT NULL, \
+ display_name TEXT NOT NULL, \
+ issuer_url TEXT, \
+ authorization_endpoint TEXT, \
+ token_endpoint TEXT, \
+ userinfo_endpoint TEXT, \
+ client_id TEXT NOT NULL, \
+ encrypted_secret TEXT NOT NULL, \
+ agent_id TEXT, \
+ tenant_key TEXT, \
+ wecom_subject_mode TEXT, \
+ scopes {json} NOT NULL, \
+ enabled INTEGER NOT NULL DEFAULT 1, \
+ version BIGINT NOT NULL DEFAULT 1, \
+ updated_at TEXT NOT NULL, \
+ PRIMARY KEY (org_id, id));\n\
+CREATE TABLE {prefix}_envelope_keys (\
+ kid TEXT PRIMARY KEY, \
+ key_material TEXT NOT NULL, \
+ created_at TEXT NOT NULL);\n\
+ALTER TABLE {prefix}_oauth_clients ADD COLUMN login_policy {json};";
 
 // --- iam.authz DDL ---------------------------------------------------------
 //

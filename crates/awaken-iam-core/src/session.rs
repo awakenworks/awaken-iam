@@ -14,8 +14,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use awaken_iam_contract::{
-    AMR_FEDERATED, AccountId, ExternalIdentityId, Session, SessionId, SessionView, Timestamp,
-    UserAuthentication,
+    AMR_FEDERATED, AMR_PASSWORD, AccountId, ExternalIdentityId, Session, SessionId, SessionView,
+    Timestamp, UserAuthentication,
 };
 
 use crate::login::hash_secret;
@@ -91,13 +91,26 @@ pub fn canonical_unix_seconds(timestamp: &Timestamp) -> Option<i64> {
 /// session was established, and `amr` is `fed` when an upstream identity
 /// provider established it. An unparseable creation time yields no evidence.
 pub fn session_authentication(session: &SessionView) -> Option<UserAuthentication> {
+    session_authentication_with_local_password(session, false)
+}
+
+/// Derive login evidence for a live session, stamping `AMR_PASSWORD` (`pwd`)
+/// when the session has no upstream external identity and was established by
+/// built-in local password authentication (ADR-0032).
+pub fn session_authentication_with_local_password(
+    session: &SessionView,
+    local_password_session: bool,
+) -> Option<UserAuthentication> {
+    let amr = if session.external_identity_id.is_some() {
+        vec![AMR_FEDERATED.to_owned()]
+    } else if local_password_session {
+        vec![AMR_PASSWORD.to_owned()]
+    } else {
+        Vec::new()
+    };
     Some(UserAuthentication {
         auth_time: canonical_unix_seconds(&session.created_at)?,
-        amr: session
-            .external_identity_id
-            .as_ref()
-            .map(|_| vec![AMR_FEDERATED.to_owned()])
-            .unwrap_or_default(),
+        amr,
     })
 }
 

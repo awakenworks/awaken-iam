@@ -26,9 +26,10 @@ use awaken_iam_client::IamClient;
 use awaken_iam_contract::{
     ApiToken, ApiTokenStatus, AuthorizationContext, AuthorizationDecision, AuthorizationOutcome,
     AuthorizationRequest, BatchAuthorizationRequest, BatchAuthorizationResponse,
-    EntitlementCheckResponse, EntitlementDecision, EntitlementRequest, NamespaceId, PolicySnapshot,
-    ResourceAuthorizationRequest, ResourceModelRegistered, ResourceModelRegistration,
-    SignerSetSnapshot, Timestamp, TokenIntrospectionRequest, TokenIntrospectionResponse,
+    EntitlementCheckResponse, EntitlementDecision, EntitlementRequest, MeScopedRolesView,
+    NamespaceId, PolicySnapshot, PrincipalRef, ResourceAuthorizationRequest,
+    ResourceModelRegistered, ResourceModelRegistration, ScopedRolesQuery, SignerSetSnapshot,
+    Timestamp, TokenIntrospectionRequest, TokenIntrospectionResponse,
 };
 use awaken_iam_core::{
     ApiTokenDirectory, EntitlementEngine, EntitlementProvider, IamCore, IamError,
@@ -279,6 +280,25 @@ impl AuthzApi {
     /// payload. Returns `None` when `since` already matches the current version.
     pub fn snapshot_since(&self, since: u64) -> Option<PolicySnapshot> {
         (self.policy_version > since).then(|| self.snapshot())
+    }
+
+    /// `GET /v1/me/scoped-roles`: non-authoritative observation of `principal`'s
+    /// effective roles (direct + live group-inherited) grouped by canonical
+    /// [`ScopeRef`](awaken_iam_contract::ScopeRef) under the current policy version.
+    pub fn effective_scoped_roles(
+        &self,
+        principal: &PrincipalRef,
+        query: &ScopedRolesQuery,
+        now_unix_secs: i64,
+    ) -> MeScopedRolesView {
+        MeScopedRolesView {
+            principal: principal.clone(),
+            policy_version: self.policy_version,
+            bindings: self
+                .core
+                .policy()
+                .effective_scoped_roles(principal, query, now_unix_secs),
+        }
     }
 
     /// Read-only access to the namespace trust directory.

@@ -114,6 +114,8 @@ struct AuthorizeQuery {
     /// IAM resume threshold carried through the login redirect: the Unix
     /// seconds the session's login must not predate.
     auth_after: Option<String>,
+    /// Optional organization hint for tenant-scoped login policy enforcement (ADR-0032).
+    organization: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -314,7 +316,17 @@ async fn authorize(
         code_expires_at: crate::clock::timestamp(now + AUTHORIZATION_CODE_TTL_SECS),
         authenticated_after,
     };
-    let authorization = state.auth.lock().await.authorize(request);
+    let requested_org = query
+        .organization
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| awaken_iam_contract::OrgId(v.to_owned()));
+    let authorization = state
+        .auth
+        .lock()
+        .await
+        .authorize_with_org(request, requested_org.as_ref());
     match authorization {
         Ok(outcome) => Redirect::to(&outcome.redirect_to).into_response(),
         Err(
@@ -322,6 +334,9 @@ async fn authorize(
             | AuthApiError::Login(_)
             | AuthApiError::ReauthenticationRequired,
         ) => login_required(&state, &return_to).await,
+        Err(AuthApiError::PasswordChangeRequired) => {
+            oauth_error(StatusCode::FORBIDDEN, "password_change_required")
+        }
         Err(AuthApiError::OAuthProvider(error)) => oauth_provider_error(error),
         Err(_) => oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
@@ -383,6 +398,13 @@ fn authorize_return_to(query: &AuthorizeQuery, authenticated_after: Option<i64>)
     }
     if let Some(after) = authenticated_after {
         encoded.append_pair("auth_after", &after.to_string());
+    }
+    if let Some(org) = query
+        .organization
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        encoded.append_pair("organization", org.trim());
     }
     format!("/v1/oauth/authorize?{}", encoded.finish())
 }

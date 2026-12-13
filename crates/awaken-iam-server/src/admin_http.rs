@@ -411,11 +411,15 @@ impl<S: PolicyStore> DaemonState<S> {
     /// One HTTP projection of the existing shared-fence refresh decision.
     /// Keep all policy decisions and snapshots behind the same failure law;
     /// rendering borrows the current PDP under this state's original mutex.
-    fn with_fresh_authorization(
+    pub(crate) fn with_fresh_authorization(
         &mut self,
         render: impl FnOnce(&crate::AuthzApi) -> Response,
     ) -> Response {
         self.with_fresh_state(|state| render(&state.authz))
+    }
+
+    pub(crate) fn check_admin_headers(&self, headers: &HeaderMap) -> Result<(), Response> {
+        authorize_admin(&self.auth, headers).map_or(Ok(()), Err)
     }
 
     fn with_fresh_state(&mut self, render: impl FnOnce(&mut Self) -> Response) -> Response {

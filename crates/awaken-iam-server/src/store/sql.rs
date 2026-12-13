@@ -45,6 +45,7 @@ mod grants;
 mod groups;
 mod identity_rows;
 mod invitations;
+mod login_policy;
 mod personal_delegation;
 mod principal_access;
 mod privacy;
@@ -899,12 +900,16 @@ impl<B: SqlConn> OAuthClientRepository for SqlStore<B> {
         let token_exchange = (!client.token_exchange.is_empty())
             .then(|| json_encode(&client.token_exchange, "oauth token exchange"))
             .transpose()?;
+        let login_policy = (!client.login_policy.is_default())
+            .then(|| json_encode(&client.login_policy, "oauth login policy"))
+            .transpose()?;
         let sql = format!(
             "INSERT INTO {t} (client_id, redirect_uris, allowed_scopes, secret_hash, \
-             token_exchange) VALUES (?, ?j, ?j, ?, ?j) ON CONFLICT (client_id) DO UPDATE SET \
+             token_exchange, login_policy) VALUES (?, ?j, ?j, ?, ?j, ?j) \
+             ON CONFLICT (client_id) DO UPDATE SET \
              redirect_uris = excluded.redirect_uris, \
              allowed_scopes = excluded.allowed_scopes, secret_hash = excluded.secret_hash, \
-             token_exchange = excluded.token_exchange",
+             token_exchange = excluded.token_exchange, login_policy = excluded.login_policy",
             t = self.table("oauth_clients")
         );
         self.backend.execute(
@@ -915,6 +920,7 @@ impl<B: SqlConn> OAuthClientRepository for SqlStore<B> {
                 p(allowed_scopes),
                 client.secret_hash,
                 token_exchange,
+                login_policy,
             ],
         )?;
         Ok(())
@@ -924,7 +930,8 @@ impl<B: SqlConn> OAuthClientRepository for SqlStore<B> {
         let sql = format!(
             "SELECT client_id, CAST(redirect_uris AS TEXT), \
              CAST(allowed_scopes AS TEXT), secret_hash, \
-             CAST(token_exchange AS TEXT) FROM {} WHERE client_id = ?",
+             CAST(token_exchange AS TEXT), CAST(login_policy AS TEXT) \
+             FROM {} WHERE client_id = ?",
             self.table("oauth_clients")
         );
         let rows = self.backend.query(&sql, &[p(client_id)])?;
@@ -935,7 +942,8 @@ impl<B: SqlConn> OAuthClientRepository for SqlStore<B> {
         let sql = format!(
             "SELECT client_id, CAST(redirect_uris AS TEXT), \
              CAST(allowed_scopes AS TEXT), secret_hash, \
-             CAST(token_exchange AS TEXT) FROM {} ORDER BY client_id",
+             CAST(token_exchange AS TEXT), CAST(login_policy AS TEXT) \
+             FROM {} ORDER BY client_id",
             self.table("oauth_clients")
         );
         self.backend

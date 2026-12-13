@@ -77,6 +77,8 @@ mod directory_api;
 pub mod http;
 mod license;
 mod local_setup;
+mod me_http;
+pub use me_http::me_router;
 mod oauth_client_admin;
 mod op_http;
 mod op_id_token;
@@ -90,8 +92,14 @@ pub use personal_delegation::{
     verify_personal_delegation_token,
 };
 pub use personal_delegation_http::personal_delegation_router;
+mod secret_cipher;
+pub use secret_cipher::Aes256GcmEnvelopeCipher;
 mod session;
 mod store;
+mod tenant_auth_http;
+pub use tenant_auth_http::{TenantAuthConfig, tenant_auth_router};
+mod tenant_idp;
+pub use tenant_idp::{DynamicProviderResolver, TenantIdpResolver};
 mod token_exchange;
 mod upstream_http;
 mod wechat_miniapp;

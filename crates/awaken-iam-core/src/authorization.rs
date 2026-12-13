@@ -43,6 +43,8 @@ use constraints::ConstraintMatch;
 mod bindings;
 #[path = "authorization/candidates.rs"]
 mod candidates;
+#[path = "authorization/scoped_roles.rs"]
+mod scoped_roles;
 #[path = "authorization/step_up.rs"]
 mod step_up;
 pub use candidates::ResourceCandidateError;

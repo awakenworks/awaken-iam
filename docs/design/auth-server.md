@@ -430,6 +430,44 @@ omitted backward-compatible default; workload exchange and other service-token
 issuers set `subject_kind: service`. A verifier reconstructs the exact
 `PrincipalRef` and never guesses from an identifier prefix.
 
+## Multi-tenant login policy, local passwords, and enterprise IM providers (ADR-0032)
+
+Per-organization authentication policy and upstream enterprise IdP connections
+remain inside IAM so products stay standard OIDC Relying Parties:
+
+1. **Three orthogonal axes.** Effective login options are computed by one pure
+   evaluator from platform defaults, the organization's
+   `OrganizationLoginPolicy` (verified email domains, `enforce_sso`,
+   `allow_local_password`, `allow_platform_providers`, `public_sso_discovery`,
+   `enabled_connection_ids`, `default_connection_id`), and the downstream
+   product's `ClientLoginPolicy` (`RegisteredClient.login_policy`). A client
+   may narrow eligible login methods, never weaken an organization's
+   `enforce_sso`.
+2. **Anti-enumeration discovery (`POST /v1/auth/discover`).** Resolves an
+   identifier (email domain) or explicit organization context under per-IP rate
+   limiting. Only verified domains with `public_sso_discovery = true` advertise
+   SSO options; unknown, unverified, and non-public domains return one uniform
+   neutral `{ "mode": "standard", "enforce_sso": false, "options": [] }` shape.
+3. **Built-in local password authentication (`LocalPasswordCredential`).**
+   Stored in its own `iam.identity` aggregate with Argon2id PHC hashes,
+   constant-time dummy verification for unknown identifiers, brute-force
+   lockout, and `must_change_password` enforcement. Password login is
+   fail-closed unless explicitly allowed and `enforce_sso` is false; success
+   establishes a canonical IAM `Session` stamped with `amr = ["pwd"]` and
+   resumes the standard OP authorization-code + PKCE flow.
+4. **Native enterprise IM adapters (`Feishu`, `DingTalk`, `WeCom`).** Each
+   implements `IdentityProviderAdapter` over the pure `HttpTransport` seam in
+   `awaken-iam-core`, normalizing deterministic immutable subjects (`union_id`,
+   `unionId`, or connection-locked `userid` / `open_userid`). Dynamic per-org
+   connections (`TenantIdpConnection`) persist AEAD-encrypted secrets in the
+   shared store and take effect immediately across all replicas under the
+   one-store rule.
+5. **Self scoped-role observation (`GET /v1/me/scoped-roles`).** Authenticated
+   with a direct, non-delegated Account Bearer access token, returning the
+   caller's merged direct `RoleBinding` and inherited `GroupRoleBinding` roles
+   keyed by canonical `ScopeRef` alongside `policy_version`. It is an
+   observation for UI display only, never an authorization decision.
+
 ## What this plane does not do
 
 - It does not store connector/third-party credentials or secrets for product

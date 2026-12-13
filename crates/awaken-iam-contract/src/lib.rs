@@ -13,12 +13,22 @@ pub use channel::{
 };
 mod identity;
 mod license;
+mod login_policy;
+pub use login_policy::{
+    AdminSetLocalPasswordRequest, ChangeLocalPasswordRequest, ClientLoginPolicy,
+    ConnectionSubjectMapping, ConnectionSubjectsQuery, CreateTenantIdpConnection,
+    LocalPasswordLoginRequest, LocalPasswordLoginResponse, LocalPasswordLoginStatus,
+    LocalPasswordStatusView, LoginDiscoveryMode, LoginDiscoveryOption, LoginDiscoveryRequest,
+    LoginDiscoveryResponse, OrganizationLoginPolicy, TenantIdpConnectionView,
+    UpdateOrganizationLoginPolicy, UpdateTenantIdpConnection, VerifiedDomain, WeComSubjectMode,
+};
 mod personal_delegation;
 mod protocol;
 mod registered_resource;
 mod resource_authorization;
 mod resource_candidates;
 mod scope_path;
+mod scoped_roles;
 pub use personal_delegation::{
     AuthorizePersonalDelegation, CreatePersonalDelegation, ListPersonalDelegations,
     MintPersonalDelegationToken, PersonalDelegation, PersonalDelegationOwnerView,
@@ -37,6 +47,7 @@ pub use resource_candidates::{
     ResourceCandidatePredicate, ResourceCandidateReason, ResourceCandidateRequest,
 };
 pub use scope_path::{ScopePath, ScopePathError, ScopePattern};
+pub use scoped_roles::{MeScopedRolesView, ScopeKindFilter, ScopedRoleEntry, ScopedRolesQuery};
 mod trust;
 
 pub use resource_authorization::{
@@ -81,12 +92,12 @@ pub use admin::{
     RetireProductSpacePlacement, RoleView, ScopeMembershipQuery, UpdateDirectoryNode, UpdateGroup,
 };
 pub use identity::{
-    AMR_FEDERATED, Account, AccountStatus, ApiToken, ApiTokenId, ApiTokenPrefix, ApiTokenView,
-    ExternalIdentity, ExternalIdentityClaims, ExternalIdentityId, ExternalIdentityKey,
-    ExternalSubject, IdentityProviderConfig, IdentityProviderConfigId, IdentityProviderKey,
-    IdentityProviderKind, JsonWebKey, Jwks, OAuthLoginState, OAuthLoginStateId,
-    OpenIdProviderMetadata, RefreshToken, RefreshTokenChainId, RefreshTokenId, RefreshTokenView,
-    Session, SessionId, SessionView, Timestamp, UserAuthentication, UserInfo,
+    AMR_FEDERATED, AMR_PASSWORD, Account, AccountStatus, ApiToken, ApiTokenId, ApiTokenPrefix,
+    ApiTokenView, ExternalIdentity, ExternalIdentityClaims, ExternalIdentityId,
+    ExternalIdentityKey, ExternalSubject, IdentityProviderConfig, IdentityProviderConfigId,
+    IdentityProviderKey, IdentityProviderKind, JsonWebKey, Jwks, OAuthLoginState,
+    OAuthLoginStateId, OpenIdProviderMetadata, RefreshToken, RefreshTokenChainId, RefreshTokenId,
+    RefreshTokenView, Session, SessionId, SessionView, Timestamp, UserAuthentication, UserInfo,
     WechatMiniProgramTokenRequest, WechatMiniProgramTokenResponse,
 };
 pub use license::{

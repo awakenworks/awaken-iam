@@ -3,16 +3,20 @@
 mod api_token;
 mod authorization;
 mod consumer_namespace;
+mod dingtalk;
 mod directory;
 mod entitlement;
 mod events;
 mod fake_provider;
+mod feishu;
 mod generic_oauth;
 mod github;
 mod google;
 mod invitation;
 mod linking;
+mod local_password;
 mod login;
+mod login_policy;
 mod oauth_provider;
 mod personal_delegation;
 mod policy_composition;
@@ -32,6 +36,7 @@ mod session;
 mod shadow;
 pub mod smoke;
 mod trust;
+mod wecom;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -47,6 +52,10 @@ pub use authorization::{
     GroupRoleBinding, PolicySet, ResourceCandidateError, RoleBinding, RoleId, ScopeGraph,
 };
 pub use consumer_namespace::{ConsumerNamespaces, action_namespace};
+pub use dingtalk::{
+    DEFAULT_DINGTALK_AUTHORIZE_ENDPOINT, DEFAULT_DINGTALK_TOKEN_ENDPOINT,
+    DEFAULT_DINGTALK_USERINFO_ENDPOINT, DingTalkProvider, DingTalkSecrets,
+};
 pub use directory::{
     DirectoryInvariant, DirectoryNode, Group, GroupId, Organization, RoleDef, RoleInvariant,
 };
@@ -61,6 +70,10 @@ pub use fake_provider::{
     JsonWebKey, JsonWebKeySet, OidcDiscoveryDocument, OidcError, TokenRequest, TokenResponse,
     UserInfoResponse,
 };
+pub use feishu::{
+    DEFAULT_FEISHU_AUTHORIZE_ENDPOINT, DEFAULT_FEISHU_TOKEN_ENDPOINT,
+    DEFAULT_FEISHU_USERINFO_ENDPOINT, FeishuProvider, FeishuSecrets,
+};
 pub use generic_oauth::{GenericOAuthProvider, GenericOAuthSecrets};
 pub use github::{
     DEFAULT_AUTHORIZE_ENDPOINT, DEFAULT_TOKEN_ENDPOINT, GithubAccessToken, GithubEmail,
@@ -74,9 +87,21 @@ pub use google::{
 };
 pub use invitation::{Invitation, normalize_invitation_email};
 pub use linking::{AccountLinker, LoginResolution, ResolveLogin};
+pub use local_password::{
+    LocalPasswordCredential, LocalPasswordError, LocalPasswordPolicy, LocalPasswordRepository,
+    hash_local_password, normalize_login_identifier, validate_password_strength,
+    verify_local_password_or_dummy,
+};
 pub use login::{
     BeginLogin, EntropySource, IssuedLogin, LoginAttempt, LoginSecrets, OAuthChallengeService,
     OsEntropy, PkceChallenge, PkceMethod,
+};
+pub use login_policy::{
+    EffectiveLoginPolicy, LoginPolicyError, OrganizationLoginPolicyRepository,
+    SecretEnvelopeCipher, TenantIdpConnection, TenantIdpConnectionRepository,
+    build_discovery_response, evaluate_login_policy, extract_email_domain, is_public_email_domain,
+    is_valid_connection_id, normalize_domain, session_satisfies_org_policy, tenant_provider_key,
+    validate_organization_login_policy,
 };
 pub use oauth_provider::{
     AuthorizationRequest as OAuthAuthorizationRequest, AuthorizedGrant, ClientDelegation,
@@ -115,10 +140,15 @@ pub use scoped_grant::{
 };
 pub use session::{
     EstablishSession, IssuedSession, SessionMinter, canonical_unix_seconds, hash_session_token,
-    session_authentication,
+    session_authentication, session_authentication_with_local_password,
 };
 pub use shadow::{DecisionSource, Divergence, ShadowAuthorizer, ShadowOutcome, ShadowReport};
 pub use trust::{NamespaceGrant, NamespaceTrustDirectory, TrustError};
+pub use wecom::{
+    DEFAULT_WECOM_AUTHORIZE_ENDPOINT, DEFAULT_WECOM_GETTOKEN_ENDPOINT,
+    DEFAULT_WECOM_GETUSERDETAIL_ENDPOINT, DEFAULT_WECOM_GETUSERINFO_ENDPOINT,
+    DirectWeComAppTokenSource, WeComAppTokenSource, WeComProvider, WeComSecrets,
+};
 
 use awaken_iam_contract::{
     Account, AccountId, ApiTokenId, ApiTokenPrefix, AuthorizationDecision, AuthorizationRequest,

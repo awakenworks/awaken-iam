@@ -33,6 +33,7 @@ use crate::admin_api::{OrganizationProvisioningStore, ResourceProvisioningStore}
 mod authorization_sources;
 mod grants;
 mod groups;
+mod login_policy;
 mod privacy;
 mod profiles;
 use privacy::{edge_admission, ensure_admitted, invitation_admission, provision_admission};
@@ -58,6 +59,10 @@ struct Identity {
     api_token_owners: BTreeMap<String, AccountId>,
     oauth_clients: BTreeMap<String, RegisteredClient>,
     oauth_codes: BTreeMap<String, StoredAuthorizationCode>,
+    local_passwords: BTreeMap<String, awaken_iam_core::LocalPasswordCredential>,
+    org_login_policies: BTreeMap<String, awaken_iam_contract::OrganizationLoginPolicy>,
+    org_verified_domains: BTreeMap<String, String>,
+    tenant_idp_connections: BTreeMap<(String, String), awaken_iam_core::TenantIdpConnection>,
 }
 
 #[derive(Clone)]

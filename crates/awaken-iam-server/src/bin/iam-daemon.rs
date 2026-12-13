@@ -45,15 +45,18 @@ use std::sync::{Arc, Mutex};
 use awaken_iam_contract::{IdentityProviderKey, ProductId};
 use awaken_iam_core::{
     AccountIdentityRepository, AccountRepository, AuthCodeRepository, EntropySource,
-    ExternalIdentityRepository, LoginFlowRepository, OAuthClientRepository, OsEntropy,
+    ExternalIdentityRepository, LocalPasswordRepository, LoginFlowRepository,
+    OAuthClientRepository, OrganizationLoginPolicyRepository, OsEntropy, SecretEnvelopeCipher,
     SessionRepository,
 };
 use awaken_iam_server::{
-    AdminAuthPolicy, AuthApi, AuthzApi, DEFAULT_PROFILE_BODY_LIMIT, DaemonState, IamDaemon,
-    RecordingExecutor, ReqwestWechatMiniProgramExchange, SessionCookieConfig, SharedAuthApi,
-    SqlConn, SqlStore, SqliteBackend, WechatMiniProgramRegistration, daemon_router, http,
-    jwks_router, op_router, postgres_migrated_store, principal_access_router, projection_router,
-    scoped_profile_router, sqlite_migrated_store, wechat_mini_program_router,
+    AdminAuthPolicy, Aes256GcmEnvelopeCipher, AuthApi, AuthzApi, DEFAULT_PROFILE_BODY_LIMIT,
+    DaemonState, IamDaemon, RecordingExecutor, ReqwestHttpTransport,
+    ReqwestWechatMiniProgramExchange, SessionCookieConfig, SharedAuthApi, SqlConn, SqlStore,
+    SqliteBackend, TenantAuthConfig, TenantIdpResolver, WechatMiniProgramRegistration,
+    daemon_router, http, jwks_router, me_router, op_router, postgres_migrated_store,
+    principal_access_router, projection_router, scoped_profile_router, sqlite_migrated_store,
+    tenant_auth_router, wechat_mini_program_router,
 };
 use serde::Deserialize;
 
@@ -138,11 +141,46 @@ async fn serve<B: SqlConn + Clone + 'static>(
     let sessions: Arc<dyn SessionRepository> = profile_store.clone();
     let oauth_clients: Arc<dyn OAuthClientRepository> = profile_store.clone();
     let oauth_codes: Arc<dyn AuthCodeRepository> = profile_store.clone();
+    let local_passwords: Arc<dyn LocalPasswordRepository> = profile_store.clone();
+    let org_login_policies: Arc<dyn OrganizationLoginPolicyRepository> = profile_store.clone();
+    let envelope_cipher: Arc<dyn SecretEnvelopeCipher> =
+        match std::env::var("IAM_SECRET_ENVELOPE_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(encoded) => Arc::new(
+                Aes256GcmEnvelopeCipher::from_base64_key(&encoded)
+                    .map_err(std::io::Error::other)?,
+            ),
+            None => {
+                let mut candidate_kek = [0u8; 32];
+                OsEntropy.fill_bytes(&mut candidate_kek);
+                Arc::new(profile_store.durable_envelope_cipher(candidate_kek)?)
+            }
+        };
+    let dynamic_idp_store = profile_store.clone();
+    let dynamic_idp_cipher = envelope_cipher.clone();
+    let dynamic_idp_issuer = issuer.clone();
+    let dynamic_idp_resolver = tokio::task::spawn_blocking(move || {
+        let transport = ReqwestHttpTransport::new()?;
+        Ok::<_, String>(Arc::new(TenantIdpResolver::new(
+            dynamic_idp_store,
+            dynamic_idp_cipher,
+            transport,
+            dynamic_idp_issuer,
+        )))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(std::io::Error::other)?;
     auth = auth
         .with_identity_repositories(accounts, external_identities, identity_commands)
         .with_login_repository(login_flows)
         .with_session_repository(sessions)
-        .with_oauth_repositories(oauth_clients, oauth_codes);
+        .with_oauth_repositories(oauth_clients, oauth_codes)
+        .with_local_password_repository(local_passwords)
+        .with_org_login_policy_repository(org_login_policies)
+        .with_dynamic_provider_resolver(dynamic_idp_resolver);
     auth = auth.with_channel_groups(profile_store.clone());
     if let Ok(path) = std::env::var("IAM_CHANNEL_VERIFIERS_FILE") {
         let verifiers: Vec<awaken_iam_server::ChannelVerifier> =
@@ -197,12 +235,33 @@ async fn serve<B: SqlConn + Clone + 'static>(
         )?
         .with_profile_body_limit(profile_body_limit),
     ));
+    let mut tenant_auth_config = TenantAuthConfig::new(issuer.clone());
+    tenant_auth_config.platform_allow_local_password = matches!(
+        std::env::var("IAM_ALLOW_LOCAL_PASSWORD")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
     let router = daemon_router(state.clone())
         .merge(awaken_iam_server::personal_delegation_router(
             auth.clone(),
             state.clone(),
-            profile_store,
+            profile_store.clone(),
             issuer.clone(),
+        ))
+        .merge(me_router(
+            auth.clone(),
+            state.clone(),
+            profile_store.clone(),
+            issuer.clone(),
+        ))
+        .merge(tenant_auth_router(
+            auth.clone(),
+            state.clone(),
+            profile_store,
+            envelope_cipher,
+            tenant_auth_config,
         ))
         .merge(awaken_iam_server::organization_member_labels_router(
             state.clone(),

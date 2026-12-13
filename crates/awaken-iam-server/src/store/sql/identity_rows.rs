@@ -80,6 +80,10 @@ pub(super) fn decode_oauth_client(row: &SqlRow) -> RepositoryResult<RegisteredCl
             .map(|policy| json_decode(&policy, "oauth token exchange"))
             .transpose()?
             .unwrap_or_default(),
+        login_policy: opt(row, 5)
+            .map(|policy| json_decode(&policy, "oauth login policy"))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 

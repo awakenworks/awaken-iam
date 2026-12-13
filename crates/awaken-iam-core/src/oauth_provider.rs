@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
-use awaken_iam_contract::{AccountId, Timestamp, UserAuthentication};
+use awaken_iam_contract::{AccountId, ClientLoginPolicy, Timestamp, UserAuthentication};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -89,6 +89,9 @@ pub struct RegisteredClient {
     /// value of every row stored before exchange existed) admits nothing.
     #[serde(default, skip_serializing_if = "ClientTokenExchangePolicy::is_empty")]
     pub token_exchange: ClientTokenExchangePolicy,
+    /// Product-level authentication method boundary (ADR-0032).
+    #[serde(default, skip_serializing_if = "ClientLoginPolicy::is_default")]
+    pub login_policy: ClientLoginPolicy,
 }
 
 /// Administrator-configured RFC 8693 token-exchange admission for one client.
@@ -165,6 +168,12 @@ impl RegisteredClient {
         self
     }
 
+    /// Attach a product-level login policy, returning the updated client.
+    pub fn with_login_policy(mut self, policy: ClientLoginPolicy) -> Self {
+        self.login_policy = policy;
+        self
+    }
+
     /// Whether this is a confidential client (holds a secret).
     pub fn is_confidential(&self) -> bool {
         self.secret_hash.is_some()
@@ -218,6 +227,7 @@ impl RegisteredClient {
             allowed_scopes: scopes.into_iter().map(Into::into).collect(),
             secret_hash: None,
             token_exchange: ClientTokenExchangePolicy::default(),
+            login_policy: ClientLoginPolicy::default(),
         }
     }
 
@@ -238,6 +248,7 @@ impl RegisteredClient {
             allowed_scopes: scopes.into_iter().map(Into::into).collect(),
             secret_hash: Some(hash_session_token(client_secret)),
             token_exchange: ClientTokenExchangePolicy::default(),
+            login_policy: ClientLoginPolicy::default(),
         }
     }
 
@@ -500,6 +511,16 @@ impl<E: EntropySource> OAuthAuthorizationServer<E> {
     pub fn register_client(&self, client: RegisteredClient) -> Result<(), OAuthProviderError> {
         self.clients
             .upsert(client)
+            .map_err(|_| OAuthProviderError::StorageUnavailable)
+    }
+
+    /// Look up one registered client from the authoritative repository.
+    pub fn get_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<RegisteredClient>, OAuthProviderError> {
+        self.clients
+            .get(client_id)
             .map_err(|_| OAuthProviderError::StorageUnavailable)
     }
 

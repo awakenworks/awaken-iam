@@ -331,6 +331,19 @@ impl RefreshTokenDirectory {
         revoked
     }
 
+    /// Revoke every live refresh token belonging to `account_id` (e.g. after
+    /// password rotation or policy tightening). Returns the number newly revoked.
+    pub fn revoke_for_account(&mut self, account_id: &AccountId, now: &Timestamp) -> usize {
+        let mut revoked = 0;
+        for token in self.by_id.values_mut() {
+            if &token.account_id == account_id && token.revoked_at.is_none() {
+                token.revoked_at = Some(now.clone());
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
     /// Number of refresh token rows currently retained in memory.
     pub fn len(&self) -> usize {
         self.by_id.len()

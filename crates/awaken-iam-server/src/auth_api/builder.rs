@@ -40,6 +40,9 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         let identity_store = crate::store::InMemoryStore::new();
         Self {
             providers: Vec::new(),
+            dynamic_providers: None,
+            local_passwords: None,
+            org_login_policies: None,
             channel_authentication: Default::default(),
             challenge: OAuthChallengeService::new(entropy.clone()),
             login_flows: Arc::new(crate::store::InMemoryStore::new()),
@@ -165,5 +168,36 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// Replace the shared authority during deployment assembly or key rollout.
     pub fn set_access_token_authority(&mut self, authority: AccessTokenAuthority) {
         self.tokens = authority;
+    }
+
+    /// Attach a dynamic tenant IdP resolver for multi-tenant OIDC / Feishu /
+    /// DingTalk / WeCom connections (ADR-0032).
+    pub fn with_dynamic_provider_resolver(
+        mut self,
+        resolver: Arc<dyn crate::tenant_idp::DynamicProviderResolver>,
+    ) -> Self {
+        self.dynamic_providers = Some(resolver);
+        self
+    }
+
+    /// Attach the durable local password repository so OP authorization enforces
+    /// `must_change_password` and `AMR_PASSWORD` (ADR-0032).
+    pub fn with_local_password_repository(
+        mut self,
+        repository: Arc<dyn LocalPasswordRepository>,
+    ) -> Self {
+        self.local_passwords = Some(repository);
+        self
+    }
+
+    /// Attach the durable organization login-policy repository so OP
+    /// authorization enforces `enforce_sso` on organization-scoped sessions
+    /// (ADR-0032).
+    pub fn with_org_login_policy_repository(
+        mut self,
+        repository: Arc<dyn OrganizationLoginPolicyRepository>,
+    ) -> Self {
+        self.org_login_policies = Some(repository);
+        self
     }
 }

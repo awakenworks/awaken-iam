@@ -70,6 +70,14 @@ pub enum IdentityProviderKind {
     Oidc,
     /// WeChat Mini Program server-side `code2Session` provider.
     WechatMiniProgram,
+    /// Feishu / Lark enterprise OAuth provider (ADR-0032).
+    Feishu,
+    /// DingTalk enterprise OAuth provider (ADR-0032).
+    #[serde(rename = "dingtalk")]
+    DingTalk,
+    /// WeCom (Enterprise WeChat) QR/OAuth provider (ADR-0032).
+    #[serde(rename = "wecom")]
+    WeCom,
 }
 
 /// Exchange a one-time WeChat Mini Program login code for an IAM token grant.
@@ -625,6 +633,8 @@ pub struct UserAuthentication {
 
 /// `amr` value for a session established by an upstream identity provider.
 pub const AMR_FEDERATED: &str = "fed";
+/// RFC 8176 `amr` value for IAM built-in local password authentication (ADR-0032).
+pub const AMR_PASSWORD: &str = "pwd";
 
 impl RefreshToken {
     /// Whether the token may still be rotated at `now`: not revoked, not already
