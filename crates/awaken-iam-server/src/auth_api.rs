@@ -750,12 +750,20 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         request: CallbackRequest,
     ) -> Result<CallbackOutcome, AuthApiError> {
         let dynamic_provider = match self.provider_index(&request.provider_key) {
-            Ok(_) => None,
+            Ok(index) => {
+                if !self.providers[index].config.enabled {
+                    return Err(AuthApiError::ProviderDisabled(request.provider_key));
+                }
+                None
+            }
             Err(AuthApiError::UnknownProvider(_)) => {
                 let Some(resolver) = self.dynamic_providers.as_ref() else {
                     return Err(AuthApiError::UnknownProvider(request.provider_key));
                 };
                 match resolver.resolve(&request.provider_key)? {
+                    Some(reg) if !reg.config.enabled => {
+                        return Err(AuthApiError::ProviderDisabled(request.provider_key));
+                    }
                     Some(reg) => Some(reg),
                     None => return Err(AuthApiError::UnknownProvider(request.provider_key)),
                 }
@@ -1725,6 +1733,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
     /// `DELETE /v1/account/identities/{provider}/{subject}`: detach an identity
     /// owned by the account.
     pub fn unlink_identity(&mut self, request: UnlinkIdentity) -> Result<(), AuthApiError> {
+        self.require_password_not_pending_change(&request.account_id)?;
         let key = awaken_iam_contract::ExternalIdentityKey {
             provider_key: request.provider_key.clone(),
             subject: request.subject.clone(),

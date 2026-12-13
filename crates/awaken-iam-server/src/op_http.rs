@@ -554,6 +554,9 @@ pub(super) fn provider_login_error(error: AuthApiError) -> Response {
         AuthApiError::ProviderDisabled(_) | AuthApiError::AccountDisabled => {
             oauth_error(StatusCode::FORBIDDEN, "access_denied")
         }
+        AuthApiError::PasswordChangeRequired => {
+            oauth_error(StatusCode::FORBIDDEN, "password_change_required")
+        }
         AuthApiError::Unauthenticated => oauth_error(StatusCode::UNAUTHORIZED, "unauthenticated"),
         AuthApiError::Login(awaken_iam_core::IamError::DuplicateExternalIdentity { .. })
         | AuthApiError::Repository(awaken_iam_core::RepositoryError::Conflict(_)) => {

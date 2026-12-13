@@ -38,6 +38,21 @@ pub struct StartLinkIdentity {
 }
 
 impl<E: EntropySource + Clone> AuthApi<E> {
+    /// Fail closed if `account_id` has a local password requiring mandatory
+    /// rotation before any non-rotation account mutation is permitted.
+    pub(super) fn require_password_not_pending_change(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<(), AuthApiError> {
+        if let Some(repo) = self.local_passwords.as_ref()
+            && let Some(cred) = repo.get_by_account(account_id)?
+            && cred.must_change_password
+        {
+            return Err(AuthApiError::PasswordChangeRequired);
+        }
+        Ok(())
+    }
+
     /// `POST /v1/account/identities`: mint a verified OAuth challenge bound to
     /// `request.account_id` so the provider callback links the verified external
     /// identity to that existing account.
@@ -46,6 +61,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
         request: StartLinkIdentity,
     ) -> Result<StartLoginOutcome, AuthApiError> {
         self.require_active_account(&request.account_id)?;
+        self.require_password_not_pending_change(&request.account_id)?;
         let account_id = request.account_id;
         self.start_oauth_flow(
             StartLogin {
@@ -190,6 +206,7 @@ impl<E: EntropySource + Clone> AuthApi<E> {
             }
         };
         self.require_active_account(target_account_id)?;
+        self.require_password_not_pending_change(target_account_id)?;
         Ok(live_session)
     }
 

@@ -210,6 +210,9 @@ async fn unlink_identity(
             AuthApiError::Login(IamError::ExternalIdentityNotFound { .. })
             | AuthApiError::Repository(RepositoryError::NotFound(_)),
         ) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(AuthApiError::PasswordChangeRequired) => {
+            error_response(StatusCode::FORBIDDEN, "password_change_required")
+        }
         Err(AuthApiError::IdentityAccountMismatch) => {
             error_response(StatusCode::FORBIDDEN, "forbidden")
         }
