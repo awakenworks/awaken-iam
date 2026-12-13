@@ -284,21 +284,17 @@ impl AuthzApi {
 
     /// `GET /v1/me/scoped-roles`: non-authoritative observation of `principal`'s
     /// effective roles (direct + live group-inherited) grouped by canonical
-    /// [`ScopeRef`](awaken_iam_contract::ScopeRef) under the current policy version.
+    /// [`ScopeRef`](awaken_iam_contract::ScopeRef), plus live group memberships
+    /// under the current policy version.
     pub fn effective_scoped_roles(
         &self,
         principal: &PrincipalRef,
         query: &ScopedRolesQuery,
         now_unix_secs: i64,
     ) -> MeScopedRolesView {
-        MeScopedRolesView {
-            principal: principal.clone(),
-            policy_version: self.policy_version,
-            bindings: self
-                .core
-                .policy()
-                .effective_scoped_roles(principal, query, now_unix_secs),
-        }
+        self.core
+            .policy()
+            .me_scoped_roles(principal, query, now_unix_secs, self.policy_version)
     }
 
     /// Read-only access to the namespace trust directory.

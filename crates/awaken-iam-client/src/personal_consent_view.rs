@@ -36,6 +36,15 @@ impl<T: PersonalConsentViewTransport> RemoteIamClient<T> {
         }
         Ok(view)
     }
+
+    /// Alias for [`Self::personal_delegation_owner_view`].
+    pub fn get_personal_delegation_owner_view(
+        &self,
+        grant_id: &str,
+        owner_access_token: &str,
+    ) -> Result<Option<PersonalDelegationOwnerView>, RemoteError> {
+        self.personal_delegation_owner_view(grant_id, owner_access_token)
+    }
 }
 
 #[cfg(test)]

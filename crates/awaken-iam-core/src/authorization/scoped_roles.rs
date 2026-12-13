@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use awaken_iam_contract::{
-    GrantSubjectRef, PrincipalRef, ScopeKindFilter, ScopeRef, ScopedRoleEntry, ScopedRolesQuery,
+    GrantSubjectRef, MeScopedRolesView, PrincipalRef, ScopeKindFilter, ScopeRef, ScopedRoleEntry,
+    ScopedRolesQuery,
 };
 
 use super::constraints::binding_time_allows;
@@ -145,6 +146,33 @@ impl PolicySet {
                 roles: roles.into_iter().collect(),
             })
             .collect()
+    }
+
+    /// Sorted, deduplicated opaque IAM group identifiers that currently contain `principal`.
+    pub fn effective_group_ids(&self, principal: &PrincipalRef) -> Vec<String> {
+        let mut group_ids = BTreeSet::new();
+        for (group_id, roster) in &self.group_rosters {
+            if roster.contains(principal) {
+                group_ids.insert(group_id.0.clone());
+            }
+        }
+        group_ids.into_iter().collect()
+    }
+
+    /// Build the full read-only [`MeScopedRolesView`] projection at `policy_version`.
+    pub fn me_scoped_roles(
+        &self,
+        principal: &PrincipalRef,
+        query: &ScopedRolesQuery,
+        now_unix_secs: i64,
+        policy_version: u64,
+    ) -> MeScopedRolesView {
+        MeScopedRolesView {
+            principal: principal.clone(),
+            policy_version,
+            group_ids: self.effective_group_ids(principal),
+            bindings: self.effective_scoped_roles(principal, query, now_unix_secs),
+        }
     }
 }
 
@@ -349,5 +377,37 @@ mod tests {
         );
         assert_eq!(only_issue.len(), 1);
         assert_eq!(only_issue[0].scope, issue_scope);
+    }
+
+    #[test]
+    fn me_scoped_roles_populates_sorted_deduplicated_group_ids_and_policy_version() {
+        let mut policy = PolicySet::new();
+        let zhang = account("zhangwei");
+        let other = account("lisi");
+
+        policy.set_group_roster(
+            GroupId("zeta_team".into()),
+            vec![zhang.clone(), zhang.clone(), other.clone()],
+        );
+        policy.set_group_roster(GroupId("alpha_team".into()), vec![zhang.clone()]);
+        policy.set_group_roster(GroupId("other_only".into()), vec![other.clone()]);
+        policy.set_group_roster(GroupId("mid_team".into()), vec![zhang.clone()]);
+
+        let view = policy.me_scoped_roles(&zhang, &ScopedRolesQuery::default(), 1_700_000_000, 19);
+        assert_eq!(view.principal, zhang);
+        assert_eq!(view.policy_version, 19);
+        assert_eq!(view.group_ids, vec!["alpha_team", "mid_team", "zeta_team"]);
+        assert!(view.bindings.is_empty());
+
+        // Removing a member updates group_ids live.
+        assert!(policy.remove_group_member(&GroupId("mid_team".into()), &zhang));
+        assert_eq!(
+            policy.effective_group_ids(&zhang),
+            vec!["alpha_team", "zeta_team"]
+        );
+        assert_eq!(
+            policy.effective_group_ids(&other),
+            vec!["other_only", "zeta_team"]
+        );
     }
 }

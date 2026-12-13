@@ -1959,5 +1959,7 @@ mod tests {
 }
 
 mod holder_reads;
+mod personal_delegation;
 mod registered_resource;
 mod resource_projection;
+mod tenant_auth;

@@ -272,7 +272,33 @@ mod tests {
                 id: GroupId("arch_group".into()),
                 org: OrgId("acme".into()),
                 display_name: Some("Architects".into()),
+                members: vec![zhang.clone(), zhang.clone()],
+                created_at: now_ts(),
+                updated_at: now_ts(),
+            },
+        )
+        .unwrap();
+        GroupRepository::upsert(
+            store.as_ref(),
+            Group {
+                id: GroupId("alpha_group".into()),
+                org: OrgId("acme".into()),
+                display_name: Some("Alpha".into()),
                 members: vec![zhang.clone()],
+                created_at: now_ts(),
+                updated_at: now_ts(),
+            },
+        )
+        .unwrap();
+        GroupRepository::upsert(
+            store.as_ref(),
+            Group {
+                id: GroupId("unrelated_group".into()),
+                org: OrgId("acme".into()),
+                display_name: Some("Unrelated".into()),
+                members: vec![PrincipalRef::Account {
+                    account_id: AccountId("disabled_user".into()),
+                }],
                 created_at: now_ts(),
                 updated_at: now_ts(),
             },
@@ -321,8 +347,9 @@ mod tests {
 
     #[tokio::test]
     async fn returns_effective_roles_with_policy_version_and_filtering() {
-        let (router, auth, _) = setup().await;
+        let (router, auth, store) = setup().await;
         let token = mint_account_token(&auth, "zhangwei").await;
+        let expected_fence_version = crate::FenceStore::fence(store.as_ref()).unwrap().version;
 
         let response = router
             .clone()
@@ -353,7 +380,8 @@ mod tests {
                 account_id: AccountId("zhangwei".into())
             }
         );
-        assert!(view.policy_version >= 1);
+        assert_eq!(view.policy_version, expected_fence_version);
+        assert_eq!(view.group_ids, vec!["alpha_group", "arch_group"]);
         assert_eq!(view.bindings.len(), 1);
         assert_eq!(
             view.bindings[0].scope,

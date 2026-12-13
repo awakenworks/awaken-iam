@@ -80,7 +80,11 @@ pub struct ScopedRoleEntry {
 pub struct MeScopedRolesView {
     pub principal: PrincipalRef,
     /// Authoritative policy snapshot version at observation time.
+    #[serde(default)]
     pub policy_version: u64,
+    /// Sorted, deduplicated IAM group identifiers the caller belongs to.
+    #[serde(default)]
+    pub group_ids: Vec<String>,
     pub bindings: Vec<ScopedRoleEntry>,
 }
 
@@ -117,6 +121,7 @@ mod tests {
                 account_id: AccountId("zhangwei".into()),
             },
             policy_version: 42,
+            group_ids: vec!["alpha_team".into(), "arch_team".into()],
             bindings: vec![ScopedRoleEntry {
                 scope: ScopeRef::Project {
                     workspace_id: WorkspaceId("ws_rd".into()),
@@ -128,5 +133,27 @@ mod tests {
         let encoded = serde_json::to_string(&view).unwrap();
         let decoded: MeScopedRolesView = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, view);
+    }
+
+    #[test]
+    fn view_deserializes_backwards_compatibly_without_group_ids_or_policy_version() {
+        let legacy = r#"{"principal":{"kind":"account","account_id":"zhangwei"},"bindings":[]}"#;
+        let decoded: MeScopedRolesView = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            MeScopedRolesView {
+                principal: PrincipalRef::Account {
+                    account_id: AccountId("zhangwei".into()),
+                },
+                policy_version: 0,
+                group_ids: Vec::new(),
+                bindings: Vec::new(),
+            }
+        );
+
+        let with_version_only = r#"{"principal":{"kind":"account","account_id":"zhangwei"},"policy_version":7,"bindings":[]}"#;
+        let decoded_v: MeScopedRolesView = serde_json::from_str(with_version_only).unwrap();
+        assert_eq!(decoded_v.policy_version, 7);
+        assert!(decoded_v.group_ids.is_empty());
     }
 }
