@@ -78,6 +78,9 @@ pub enum IdentityProviderKind {
     /// WeCom (Enterprise WeChat) QR/OAuth provider (ADR-0032).
     #[serde(rename = "wecom")]
     WeCom,
+    /// WeChat Open Platform Web QR OAuth2 (`snsapi_login`) provider.
+    #[serde(rename = "wechat_open")]
+    WeChatOpen,
 }
 
 /// Exchange a one-time WeChat Mini Program login code for an IAM token grant.

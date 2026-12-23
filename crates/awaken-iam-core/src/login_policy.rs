@@ -265,7 +265,9 @@ impl TenantIdpConnection {
                     });
                 }
             }
-            IdentityProviderKind::Feishu | IdentityProviderKind::DingTalk => {}
+            IdentityProviderKind::Feishu
+            | IdentityProviderKind::DingTalk
+            | IdentityProviderKind::WeChatOpen => {}
             IdentityProviderKind::WeCom => {
                 if self.wecom_subject_mode.is_none() {
                     return Err(LoginPolicyError::InvalidConnection {

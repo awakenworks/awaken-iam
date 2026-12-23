@@ -35,6 +35,7 @@ mod scoped_grant;
 mod session;
 pub mod smoke;
 mod trust;
+mod wechat_open;
 mod wecom;
 
 use std::collections::HashMap;
@@ -143,6 +144,10 @@ pub use session::{
     session_authentication, session_authentication_with_local_password,
 };
 pub use trust::{NamespaceGrant, NamespaceTrustDirectory, TrustError};
+pub use wechat_open::{
+    DEFAULT_WECHAT_OPEN_AUTHORIZE_ENDPOINT, DEFAULT_WECHAT_OPEN_TOKEN_ENDPOINT,
+    DEFAULT_WECHAT_OPEN_USERINFO_ENDPOINT, WeChatOpenProvider, WeChatOpenSecrets,
+};
 pub use wecom::{
     DEFAULT_WECOM_AUTHORIZE_ENDPOINT, DEFAULT_WECOM_GETTOKEN_ENDPOINT,
     DEFAULT_WECOM_GETUSERDETAIL_ENDPOINT, DEFAULT_WECOM_GETUSERINFO_ENDPOINT,

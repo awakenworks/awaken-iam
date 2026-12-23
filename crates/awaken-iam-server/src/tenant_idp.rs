@@ -18,7 +18,8 @@ use awaken_iam_core::{
     DEFAULT_WECOM_GETTOKEN_ENDPOINT, DingTalkProvider, DingTalkSecrets, DirectWeComAppTokenSource,
     FeishuProvider, FeishuSecrets, GenericOAuthProvider, GenericOAuthSecrets, HttpTransport,
     IdentityProviderAdapter, ProviderError, SecretEnvelopeCipher, TenantIdpConnection,
-    TenantIdpConnectionRepository, WeComAppTokenSource, WeComProvider, WeComSecrets,
+    TenantIdpConnectionRepository, WeChatOpenProvider, WeChatOpenSecrets, WeComAppTokenSource,
+    WeComProvider, WeComSecrets,
 };
 
 use crate::{AuthApiError, ProviderRegistration};
@@ -234,6 +235,22 @@ where
                     conn.scopes.clone(),
                 )
             }
+            IdentityProviderKind::WeChatOpen => (
+                Box::new(WeChatOpenProvider::new(
+                    WeChatOpenSecrets {
+                        app_secret: client_secret,
+                        userinfo_endpoint: conn.userinfo_endpoint.clone(),
+                    },
+                    self.transport.clone(),
+                )),
+                false,
+                false,
+                if conn.scopes.is_empty() {
+                    vec!["snsapi_login".into()]
+                } else {
+                    conn.scopes.clone()
+                },
+            ),
             IdentityProviderKind::Fake | IdentityProviderKind::WechatMiniProgram => {
                 return Err(AuthApiError::UnknownProvider(conn.provider_key));
             }
